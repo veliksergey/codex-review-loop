@@ -373,7 +373,10 @@ template changes. Update to get the fixed check.
   conflict; and a new section, 4.10, says what the guards are for and what each step
   assumes. A last pass put each rule in one place: a table at the start of section 4
   says where, other passages name that place, and risk rows that said the same are
-  one row.
+  one row. The experiments of phase 0 then ran, and the plan carries what they showed:
+  a task session ends its own background commands, because deleting a session did not
+  end them; the board no longer takes the listing's `done` for the end of a turn; and
+  section 7 has a table of what each experiment showed.
 - 2026-11-25: `docs/PARALLEL_TASKS_PLAN.md` plans a feature that is not built: several
   tasks in one repository at the same time, each in its own worktree folder and
   branch, each reviewed by the loop and merged into the branch checked out in the

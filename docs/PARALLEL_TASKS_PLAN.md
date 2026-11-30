@@ -368,12 +368,12 @@ to a rule is made where the rule is specified:
   that the main folder's `.worktreeinclude` lists, to `copied-files.txt` there; then
   it copies them and writes the task file and the status file. As the last thing
   before the launch it moves the task's line to `started` and records the launch in
-  the task's launch record (4.4); then it starts the task session, and adds the short id that
-  `claude --bg` printed to that record. From that moment the status file is the task
-  session's alone (4.7, rule 9). The line says `started` before the session exists, so that no session ever
-  works on a task its record still calls `starting`. When the launch fails, or the
-  listing does not show the session (below), the task is a started one without a
-  session, and `task resume` gives it one.
+  the task's launch record (4.4); then it starts the task session, and adds the short id
+  that `claude --bg` printed to that record. From that moment the status file is the
+  task session's alone (4.7, rule 9). The line says `started` before the session exists,
+  so that no session ever works on a task its record still calls `starting`. When the
+  launch fails, or the listing does not show the session (below), the task is a started
+  one without a session, and `task resume` gives it one.
 
   Two `task new` can continue the same `starting` task at the same moment, from two
   control sessions. The move of the line settles which of them starts the session:
@@ -602,13 +602,15 @@ with the mode chosen in `task new`. Facts behind it, from Claude Code's pages re
   order that decides it (permission-modes page, "Which mode a session starts in").
   When `auto` is not available to a session, Claude Code starts it in Manual mode
   instead (same page).
-- **Unverified, spike S1:** starting `claude --bg` from the Bash tool of another
+- **Checked by spike S1:** starting `claude --bg` from the Bash tool of another
   session. Claude Code sets `CLAUDE_CODE_CHILD_SESSION` in the processes it starts,
   and an interactive session that inherits it saves no transcript; the errors page
   names `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1` to keep them. Whether this applies to
   a background session, and whether the first prompt runs the plugin's skill, is what
-  S1 checks, with the command above; its row in section 7 says how, and what follows
-  when the transcript is kept only with that variable set.
+  S1 checked, with the command above. Observed on 2026-11-30 with Claude Code 2.1.332
+  on Windows: the session started, ran the plugin's skill as its first prompt, and
+  kept its transcript without that variable (section 7). Other systems were not
+  tried.
 
 **No second way to start.** The first release has no one-terminal fallback
 (decision D1). Background sessions are not available where the `disableAgentView`
@@ -677,11 +679,13 @@ session cannot write to its status file. So the board's next-step line says
 or a web domain can apply to the whole repository, so that the one-time answer fits
 an approval meant for this task only.
 
-A question written as plain text ends the turn, and agent view then shows the row as
-completed. So the task session asks in plain text only when `AskUserQuestion` is
-denied, for example by a permission rule: it first records in its status file what it
-waits for, then asks and ends its turn. The board shows that the task waits for the
-user, and a reply in the peek panel continues it.
+A question written as plain text ends the turn. How agent view then shows the row is
+Claude Code's own reading of the conversation (4.5): in phase 0 such a row showed as
+needing input, and another wording could show as completed. So the task session asks
+in plain text only when `AskUserQuestion` is denied, for example by a permission rule:
+it first records in its status file what it waits for, then asks and ends its turn. The
+board shows that the task waits for the user, and a reply in the peek panel continues
+it.
 
 Row 5 is the authorization that the user's global rules require before a commit and
 a merge. The answer is copied into the task file's decisions, marked `[user, <date>]`
@@ -868,6 +872,14 @@ listing no longer shows reads "session missing: `/codex-review-loop:task resume
 <slug>` starts a new one" (4.2). Agent view lists the same tasks under the same
 names, `<repo>/<slug>`, so the two views match.
 
+Of the listing's fields, `state` is Claude Code's own reading of the conversation, not
+a fact of the process. Observed in phase 0 (2026-11-30, Claude Code 2.1.332): of four
+sessions whose last turn had ended, three were listed as `working` and one as `done`,
+all with `status` `idle`. So the board takes `working` and `done` as hints only.
+Whether a turn runs it reads from `status`, and where a task stands from the task's
+own status file. `blocked` with its `waitingFor`, `failed`, and `stopped` it shows as
+the listing gives them.
+
 A script prints the facts as `key=value` lines and the skill turns them into the
 table, so the board's facts are tested and only its layout is written by Claude.
 
@@ -960,37 +972,44 @@ table, so the board's facts are tested and only its layout is written by Claude.
   `resolve_root_git_project_for_trust` follows the worktree's `.git` file back to the
   main repository (source of Codex 0.171.0, `codex-rs/git-utils/src/trust.rs`), and
   OpenAI's configuration reference says that `trust_level` marks "a project or
-  worktree as trusted or untrusted". A reading of the source of 0.172.0, not run, says
-  a trusted worktree's own `.codex/config.toml` is read, so a `review_model` set there
-  applies; spike S3 checks it as far as one run can tell (section 7). A worktree moved
-  by hand still finds the repository through its `.git` file, which holds an absolute
-  path by default, but the repository's record of it still names the old path: the
-  git-worktree manual says the main worktree then cannot find it, and Codex 0.171.0
-  checks that record too, so it does not apply the main repository's trust to the moved
-  folder (`resolve_root_git_project_for_trust` in `codex-rs/git-utils/src/trust.rs`
-  compares the recorded folder with the current one). `git worktree repair` fixes both,
-  and a task folder is never moved by hand while its task runs. Retiring moves a folder
-  with `git worktree move`, which updates the link, as the git-worktree manual says of
-  that command.
+  worktree as trusted or untrusted". A trusted worktree's own `.codex/config.toml` is
+  read, so a `review_model` set there applies: a reading of the source of 0.172.0 said
+  so, and S3 showed it with 0.171.0, where a made-up model name in an untracked file of
+  the task folder made the review fail (section 7). So a change under review can set the
+  model that reviews it, in a task folder as in any trusted repository the loop runs in.
+  The loop reports the review model it finds and tells the reviewer that the change
+  edits a file under `.codex`; a guard against it is a matter for the loop itself,
+  outside this plan. A worktree moved by hand still finds the repository through its
+  `.git` file, which holds an absolute path by default, but the repository's record of
+  it still names the old path: the git-worktree manual says the main worktree then
+  cannot find it, and Codex 0.171.0 checks that record too, so it does not apply the
+  main repository's trust to the moved folder (`resolve_root_git_project_for_trust` in
+  `codex-rs/git-utils/src/trust.rs` compares the recorded folder with the current one).
+  `git worktree repair` fixes both, and a task folder is never moved by hand while its
+  task runs. Retiring moves a folder with `git worktree move`, which updates the link,
+  as the git-worktree manual says of that command.
 - **The reviewer reads the main repository's `.git`.** A task folder's git data lives
   in the main folder's `.git/worktrees/<name>`. The loop's guide recorded on
   2026-11-12 that the read-only sandbox grants read access from the root of the file
   system. On Windows, a reading of Codex's source says this depends on the sandbox
   mode, and that the elevated mode grants a repository under the user's profile
-  folder; spike S3 checks it.
+  folder. S3 showed it for the one layout it ran in: the reviewer's git commands
+  worked in a task folder beside its main folder, both under the user's profile
+  folder (section 7).
 - **Reviews at the same time.** Each Codex run writes its own session file, and the
   state databases in the Codex home are shared. Open issues in Codex's repository,
   read on 2026-11-24, report trouble when runs overlap: rows lost when concurrent
   first runs share a fresh Codex home (#42447); Windows sandbox instances racing to
   write one file (#33741); sandboxed commands that hang in one worktree on Windows
   with 0.172.0 (#63631); and HTTP 429 or "reached concurrency limit" errors with about
-  three sessions at once (#43402, #54010, #54017). Spike S5 runs two reviews at once
-  on Windows. The loop already stops a round whose Codex run exits with an error, and
-  the task then waits for the user. If S5 shows that two reviews at once interfere,
-  the plan adds a queue for Codex reviews before any code: a shared lock, like the
-  merge lock, that lets only as many reviews run at once as S5 found to work, while
-  the tasks' other steps go on, and the board shows a task that waits for its turn
-  (decision D8).
+  three sessions at once (#43402, #54010, #54017). Spike S5 ran two reviews at once
+  on Windows, and neither disturbed the other (section 7), so the first release has
+  no queue for reviews. The loop already stops a round whose Codex run exits with an
+  error, and the task then waits for the user. Had they interfered, the plan would have
+  gained a queue for Codex reviews, and that stays the remedy if more reviews at once
+  than S5 tried do interfere: a shared lock, like the merge lock, that lets only as many
+  reviews run at once as S5 found to work, while the tasks' other steps go on, and the
+  board shows a task that waits for its turn (decision D8).
 - **Cost.** Each Codex review is one run that counts toward the user's ChatGPT
   allowance: OpenAI's pricing page says that "local messages and cloud chats share
   your plan's usage allowance" and that reviews run locally count toward the general
@@ -1132,12 +1151,13 @@ section names. First the rules every git step keeps, then the steps.
    `tasks.md`, with an id of its own, the command, and the time. The task session
    looks for it at every step boundary: between git steps, between runs of the loop,
    and, through the loop's own check, before each review round (4.6). An open request
-   whose id the status file does not record yet makes it pause: it records `paused`
-   and that id. The control session goes on once the session has paused, or
-   waits on the user with no git step open in its journal (4.8) and the merge lock
-   not held by it; it tells the user when that takes more than a few minutes, and
-   does nothing meanwhile. Then it reads the journal and the branches again: a task
-   that merged in the meantime is offered to `task clean`, not abandoned.
+   whose id the status file does not record yet makes it pause: it ends the background
+   commands it started (step 8), and records `paused` and that id. The control session
+   goes on once the session has paused, or waits on the user with no git step open in
+   its journal (4.8) and the merge lock not held by it; it tells the user when that
+   takes more than a few minutes, and does nothing meanwhile. Then it reads the journal
+   and the branches again: a task that merged in the meantime is offered to `task
+   clean`, not abandoned.
 
    A request holds the task until the command that wrote it is done, and no longer.
    `task stop` and `task abandon` mark their own request as done when they end:
@@ -1752,10 +1772,20 @@ section names. First the rules every git step keeps, then the steps.
    taking the retirement back returns it to that state. It can be taken back only
    while the folder is still where that state expects it; once the folder has moved,
    the retirement is finished, not taken back. Then
-   the control session deletes the task's session with `claude rm <id>`. That also stops
-   the background shell commands and subagents the session started, which stopping a
-   session does not: they carry over to its next process (agent view page, "The
-   supervisor process"). It also deletes the session's own scratch folder,
+   the control session deletes the task's session with `claude rm <id>`. That does not
+   end what the session left running. The agent view page says that the background
+   shell commands a session started carry over when its process stops, and that
+   "if you delete the session, everything it carried over stops" ("The supervisor
+   process"). Phase 0 showed otherwise for the deletion (section 7; observed on
+   2026-11-30 with Claude Code 2.1.332 on Windows, in two runs): a background command
+   that a session had started went on running after `claude stop` and after
+   `claude rm`, with the session gone from the listing, and its shell kept its working
+   directory in the task folder. So the task session ends what it started itself.
+   Before it pauses for a `task stop` or a `task abandon` (rule 9), and before it
+   records a finished phase, it stops every background command and every background
+   subagent it started, and checks that none is left; one it cannot end it names in
+   the status file, and the retirement shows that name. `claude rm` also deletes the
+   session's own scratch folder,
    `~/.claude/jobs/<id>/tmp/` (agent view page, "Where state is stored"), so the task
    session keeps nothing the task needs there: its work stays in the task folder and its
    record in its log folder, and approvals 8 and 9 say what deleting the session
@@ -1792,11 +1822,16 @@ section names. First the rules every git step keeps, then the steps.
    (`builtin/worktree.c` at the tag `v2.56.0`, read 2026-11-24). On Windows the
    rename fails while a program has its working directory in the folder, as
    Microsoft's page quoted above says of a process's current directory; such a folder
-   stays where it was, and the user is told. Whether the rename also fails while a
-   program only holds a file open somewhere below the folder is unverified: no source
-   read for this plan says so, and it can depend on how the program opened the file.
-   S4 records what happens for two such programs (section 7). So a move that
-   succeeded shows on no system that nothing writes into the folder. On macOS and
+   stays where it was, and the user is told. The rename is refused as well while a
+   program only holds a file open somewhere below the folder. Observed on 2026-11-30
+   on Windows 11, for two programs: a shell that redirected its output into such a
+   file, and a program that held one open for writing and shared it with no one.
+   Other ways of opening a file were not tried, so a move that succeeded still shows
+   on no system that nothing writes into the folder. A move that is refused after the
+   session was deleted most often means that a command the session started still runs
+   in the folder, as when the session ended without a pause: retiring says so, says
+   how to find it, by the processes whose command line or working directory names the
+   folder, and ends no process itself. On macOS and
    Linux the rename succeeds in any case: a program that writes to an open file goes
    on writing into the retired folder, and one that writes by the old path finds
    nothing there. When something creates the old path again, the board reports it,
@@ -1871,12 +1906,13 @@ section names. First the rules every git step keeps, then the steps.
       files of a folder mounted there from elsewhere. On Linux it reads
       `/proc/self/mountinfo`, which lists bind mounts of the same file system too,
       and on macOS the output of `mount`; on Windows, which command tells a folder
-      that a volume is mounted on from an ordinary folder is unverified, and S4 finds
-      it (section 7). The user is asked to unmount it first. Then it unlinks every link,
-      because on Windows `git worktree remove` follows junctions, such as those a
-      package manager creates, and deletes what they point to; refuses populated
-      submodules; and removes the folder with `git worktree remove --force`, which the
-      approval covers.
+      that a volume is mounted on from an ordinary folder and from a junction is
+      still unverified: S4 told a junction from an ordinary folder, and did not try a
+      mounted volume, which needs an elevated shell (section 7). The user is asked to
+      unmount it first. Then it unlinks every link, because on Windows `git worktree
+      remove` follows junctions, such as those a package manager creates, and deletes
+      what they point to; refuses populated submodules; and removes the folder with `git
+      worktree remove --force`, which the approval covers.
    - **8e.** The purge's list offers two choices for each task, which the purge reads
       before step 8a and the manifest records: the folder alone, or the folder with
       its branch. A branch alone is not a choice while its folder exists, because the
@@ -1970,8 +2006,11 @@ section names. First the rules every git step keeps, then the steps.
    non-zero" (same source). What is left is a folder at the purging path, partly or
    wholly empty and no longer a worktree, and the branch stays. The next purge removes
    such a folder only when it is empty and sits at the purging path the status file
-   records; anything else is listed for the user to inspect, with a new OK. S4 checks
-   what such a failure leaves. Logs stay in every case.
+   records; anything else is listed for the user to inspect, with a new OK. Observed on
+   2026-11-30 on Windows, with one file of the folder held open: `git worktree remove
+   --force` exited 255 with "failed to delete", left the folder with part of its files
+   and without its `.git` file, and git no longer listed the worktree. Logs stay in
+   every case.
 9. **Never pushed.** Nothing in these steps pushes, force-pushes, amends, or resets,
    and nothing aborts a rebase (step 5).
 
@@ -2174,7 +2213,8 @@ commands that writes to the main folder. A lasting permission answer the user gi
 in a task session is saved there by Claude Code itself (4.3). Decision D11 keeps it
 so, because each task merges itself, also while the user's terminal is closed. The
 alternative, isolation through `EnterWorktree` with the control session merging,
-takes over only if spike S6 shows that Claude Code refuses the merge's commands.
+takes over only if spike S6 shows that Claude Code refuses the merge's commands. S6
+showed no refusal and no prompt (section 7).
 
 ## 6. Changes to this repository, once built
 
@@ -2217,14 +2257,13 @@ there, and once for Codex, whose trust is its own: a
 `[projects."<scratch main folder>"]` entry with `trust_level = "trusted"` in
 `~/.codex/config.toml`, as the configuration reference describes. `codex exec
 --trust` would save trust too, but it is an option of a run, which needs a prompt
-and so would spend a request outside the budget below. What each spike observed is
+and so would spend a request of its own. What each spike observed is
 kept in the loop's private log folder. A failure changes this plan before any code is
 written; the paragraph after the table says how. S3 and S5 run the loop with
-`--report-only`, which runs one round and no rebuttal. Phase 0 starts at most four
-Codex runs: three reviews, and in S3 one run
-that is expected to fail at its first request, because its model name does not
-exist. Whether such a failed request counts against the allowance is not
-documented, so the budget counts it; any more needs the maintainer's OK first.
+`--report-only`, which runs one round and no rebuttal. Run once, phase 0 starts
+four Codex runs: three reviews, and in S3 one run that is expected to fail at its
+first request, because its model name does not exist. Whether such a failed request
+counts against the allowance is not documented.
 
 The spikes run in the order of what each could overturn, and phase 0 stops at the
 first failure, which changes this plan before the next spike runs (decision D10):
@@ -2254,7 +2293,8 @@ What S6 sees for each of its operations leads to one thing only:
 
 Each spike records the mode its task session really ran in, read from the session's
 status bar after attaching, which shows `auto mode on` or `manual mode on`
-(permission-modes page): Claude Code starts a session in Manual mode when `auto` is
+(permission-modes page), or from the session's transcript, which records the mode
+(observed in S1): Claude Code starts a session in Manual mode when `auto` is
 not available to it (4.2). What a session in another mode did says nothing about auto
 mode. That part of the spike then counts as not verified, and it is run again in
 `auto` before `task new` offers `auto` first (D12).
@@ -2262,11 +2302,11 @@ mode. That part of the spike then counts as not verified, and it is run again in
 | Spike | Question | Passes when |
 |---|---|---|
 | S1 | Can a session's Bash tool start a background session in a task folder? | `claude --bg --name` from the Bash tool starts it; `claude agents --json` lists it under that name; its first prompt runs a plugin skill, and the plugin's agents, as the test-author agent will be, are available to it; it makes no worktree of its own; it can read its full session id from `CLAUDE_CODE_SESSION_ID`, and that id can be matched both to the session's entry in `claude agents --json` and to the short id that `claude --bg` printed, so that a command can tell which listed session holds a task's runner claim; `claude --resume` finds the transcript of a session started with the launch command of 4.2, its flags as they stand and, in place of `task-run`, which does not exist before phase 2, a disposable skill of a scratch plugin that the maintainer installs for the spike, user-invoked only, as `task-run` will be, and with one agent beside it. If the transcript is kept only with `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1` set for the launch, that variable becomes part of the launch command, for `task new` and `task resume` alike, and the rest of phase 0 runs with it. If it is kept neither way, S1 fails. |
-| S2 | Do its questions and prompts reach the user? | `AskUserQuestion` shows as `blocked` with `waitingFor` `input needed`, and a reply from the peek panel answers it; a permission prompt shows as `blocked` with `permission prompt`, and attaching answers it; with `AskUserQuestion` denied by a permission rule, the session records its wait in a status file of the shape of 4.5, written for the spike, and `claude agents --json --all` shows the session with the recorded id as `done`: the listing without `--all` leaves out a completed session whose process has exited (agent view page). How the board combines the two is a test of phase 2, which builds the board. |
+| S2 | Do its questions and prompts reach the user? | `AskUserQuestion` shows as `blocked` with `waitingFor` `input needed`, and a reply from the peek panel answers it; a permission prompt shows as `blocked` with `permission prompt`, and attaching answers it; with `AskUserQuestion` denied by a permission rule, the session records its wait in a status file of the shape of 4.5, written for the spike, and `claude agents --json --all` shows the session with the recorded id, in whatever state Claude Code gives it: the listing without `--all` leaves out a completed session whose process has exited (agent view page). How the board combines the two is a test of phase 2, which builds the board. |
 | S6 | Can a task session commit and merge with nobody attached? | From a background task session in `auto` mode, three operations run without a prompt and without a refusal by Claude Code: the commit, `git add -A` and `git commit` of a disposable change in the task folder; and, with a scratch repository's main folder as the working directory, the merge's own two operations, `git read-tree -m -u` on a disposable change and `git update-ref` of a disposable branch checked out there. For each, the spike records whether a permission prompt appeared and needed attaching, and whether auto mode's classifier blocked it. The agent view page says that a background session in a worktree "still asks before committing or switching branches", so the commit is the first thing S6 tries. The prototype's `worktree.sh merge`, which runs `git merge --ff-only`, does not stand in for the merge's operations. What follows from each thing S6 can see, a run with nobody attached, a prompt the user can answer, or a refusal, is in the table above this one. |
 | S3 | Does a loop round work in a task folder? One review, with `--report-only`, on a change left uncommitted in the task folder, since the loop stops when there is nothing to review. | The reviewer's commands read the main repository's `.git` through the read-only sandbox; `fingerprint.sh`, `instruction-changes.sh`, and `round-facts.sh` work; the log folder is the task's. Whether Codex reads the task folder's own `.codex/config.toml` cannot be told from the loop's report, which takes the review model from the configuration files, not from Codex. So, with the repository trusted for Codex, the task folder's `.codex/config.toml`, and only that one, sets `review_model` to a model name that does not exist, as an uncommitted change. A run that fails on that name shows that Codex read the task folder's file; S3 then removes the name and runs again, which is also the control: the same review without the name succeeds. A run that succeeds shows only that the name there did not take effect: Codex may not have read the file, or may have read it and let another setting win. That run is S3's review, and whether Codex reads the file then stays unverified, which the guide says. Either way S3 spends one review. |
-| S5 | Do two task sessions review at once without interfering? Two reviews, each with `--report-only`, on a change left uncommitted in each task folder. | Both rounds complete, each fingerprint matches, each log folder holds only its own task's files, and the two reviews did run at the same time: the start and end times that each round's command prints overlap. Two reviews that did not overlap show nothing about running at once: S5 is then inconclusive, not passed, and running it again needs the maintainer's OK, since it goes beyond the budget of Codex runs. If the reviews interfere, the plan adds a queue for Codex reviews before any code (4.6, decision D8). |
-| S4 | Can the control session move and remove a task folder on Windows, after a background session? No task command exists yet, so S4 runs the git commands that retiring and the purge will run. | `git worktree move` of a task folder fails while the folder's session runs and while a shell's working directory is in it, and the folder then stays where it was; it succeeds after `claude rm`, and after that shell left the folder. `claude rm` leaves the folder in place and stops a background command the session started, such as one that writes a file every second, which `claude stop` alone does not. A folder with a volume mounted on it (`mountvol`) can be told from an ordinary folder and from a junction by a command that only reads: S4 tries `mountvol <folder> /L`, `fsutil reparsepoint query <folder>`, and what `ls -l` and `test -L` show in Git Bash, and passes when at least one of them tells the three apart. The purge of phase 1 uses that one, and its refusal of a mounted folder is a test of phase 1 (section 8). Observations, not conditions: what `git worktree move` does while a program only holds a file open below the folder, tried with two programs, a shell that redirects its output into the file, and a program that opens the file for writing and shares it with no one; and what `git worktree remove --force` leaves, on disk and in `git worktree list`, when it fails halfway because it cannot delete a file. |
+| S5 | Do two task sessions review at once without interfering? Two reviews, each with `--report-only`, on a change left uncommitted in each task folder. | Both rounds complete, each fingerprint matches, each log folder holds only its own task's files, and the two reviews did run at the same time: the start and end times that each round's command prints overlap. Two reviews that did not overlap show nothing about running at once: S5 is then inconclusive, not passed, and is run again. If the reviews interfere, the plan adds a queue for Codex reviews before any code (4.6, decision D8). |
+| S4 | Can the control session move and remove a task folder on Windows, after a background session? No task command exists yet, so S4 runs the git commands that retiring and the purge will run. | `git worktree move` of a task folder fails while the folder's session runs and while a shell's working directory is in it, and the folder then stays where it was; it succeeds after `claude rm`, and after that shell left the folder. `claude rm` leaves the folder in place. A background command the session started, such as one that writes a file every second, is ended by the session itself before it is deleted, and the move then succeeds: neither `claude stop` nor `claude rm` ended such a command when this was first tried, on 2026-11-30, which changed this condition and step 8 of 4.7. A folder with a volume mounted on it (`mountvol`) can be told from an ordinary folder and from a junction by a command that only reads: S4 tries `mountvol <folder> /L`, `fsutil reparsepoint query <folder>`, and what `ls -l` and `test -L` show in Git Bash, and passes when at least one of them tells the three apart. The purge of phase 1 uses that one, and its refusal of a mounted folder is a test of phase 1 (section 8). Observations, not conditions: what `git worktree move` does while a program only holds a file open below the folder, tried with two programs, a shell that redirects its output into the file, and a program that opens the file for writing and shares it with no one; and what `git worktree remove --force` leaves, on disk and in `git worktree list`, when it fails halfway because it cannot delete a file. |
 
 What a failure leads to is settled, except for S3, S4, and the commit in S6. If S1 or
 S2 fails, option B becomes the design, and the plan is rewritten around it (D1). What
@@ -2283,6 +2323,22 @@ and S4 look at is an observation, not a condition: whether Codex reads a task
 folder's own `.codex/config.toml`, what a move does while a program holds a file open
 below the folder, and what a removal that fails halfway leaves. Either result is
 recorded, and the plan and the guide then say which one holds (4.6; 4.7, step 8).
+
+**Phase 0 as it ran.** On 2026-11-30, with Claude Code 2.1.332, git 2.56, and Codex
+CLI 0.171.0 on Windows 11, in a scratch repository, with the spikes' sessions in
+`auto` mode, which each session's transcript records. S4 ran before S3 and S5,
+because it needs no Codex run. Four Codex runs were spent: three
+reviews, and the one that was expected to fail. Nothing was tried on macOS or Linux.
+What each run showed in full is in the private record.
+
+| Spike | Result | What it showed, and what it changed |
+|---|---|---|
+| S1 | Passed | Every condition held, with the launch command of 4.2 as it stands and no extra variable. Trusting the main folder was enough for the task folder. A write to the task's log folder, outside the task folder, was allowed in `auto` mode without a prompt |
+| S2 | Passed | A question showed as `blocked` with `input needed`, a permission prompt as `blocked` with `permission prompt`, and each answer continued its session. Two corrections came of it: a question asked as plain text showed as `blocked`, not as completed (4.3), and `state` turned out to be Claude Code's reading of the conversation, which called three of four finished turns `working` (4.5) |
+| S6 | Passed | The commit, the update of the main folder's files, and the move of the branch checked out there each ran without a prompt and without a refusal, so D5 and D11 stand. It was one run in a repository with nothing of value, and auto mode decides each command as it comes |
+| S4 | Failed on one condition, which changed the plan; the changed condition then held | `claude rm` did not end a background command the session had started, in two runs, and the move of the folder was then refused. Step 8 of 4.7 changed: the task session ends its own background commands. Tried again that way: a session ended its command with its own stop tool, no process of it was left, and after `claude rm` the move worked. The other conditions tried were met: the move is refused while the session or a shell sits in the folder and works after `claude rm`, which leaves the folder and the transcript. Not tried: a folder with a volume mounted on it, which needs an elevated shell |
+| S3 | Passed | A background session in `auto` mode ran the loop once, with `--report-only`, without a prompt. With a made-up `review_model` in the task folder's own untracked `.codex/config.toml`, Codex failed on that name, so it reads that file on the trust of the main folder. Without the name the review completed: the reviewer's git commands ran in the task folder through the read-only sandbox, the three scripts worked, the fingerprint matched, and the log folder was the task's |
+| S5 | Passed | Two sessions started in the same second each ran one review; the two Codex runs overlapped for 34 seconds, both completed, each fingerprint matched, and each log folder held only its own run. No queue for reviews is added (D8). It shows two reviews at once, not more |
 
 **Phase 1: the git steps.** Port `worktree.sh` and its tests, `hash` among them; add
 `retire` and `purge` in place of `remove`, `resolve-continue`, `switch`, and
@@ -2531,8 +2587,11 @@ terminal per task, for users whose organization turns agent view off (decision D
       nothing of the folder.
     - A file written at the old path after a retirement, which the board reports and
       nothing touches.
-    - A retired path that already holds a file of any name, which retiring leaves
+        - A retired path that already holds a file of any name, which retiring leaves
       untouched.
+    - On Windows, a retirement while a command that the deleted session left behind
+      still has its working directory in the folder: the move is refused, retiring
+      reports it as that, and the folder stays.
     - A task folder with a populated submodule, which is retired in place.
     - A task folder whose record holds an empty `modules` folder, which is retired
       in place.
@@ -2837,8 +2896,11 @@ terminal per task, for users whose organization turns agent view off (decision D
   23. `task abandon` during a conflict: the folder is retired with the rebase still
       stopped, and nothing of it is deleted.
   24. A task whose rebase left nothing to merge and whose user answers that the base
-      does not hold the change: the task is `stopped`, names the commit it had
+            does not hold the change: the task is `stopped`, names the commit it had
       before, and goes on when the user says what is missing.
+  25. A task whose session started a background command, stopped with `task stop`
+      and, in a second run, retired with `task clean`: the session ends the command
+      before it pauses or finishes, no process of it is left, and the folder moves.
 
   A failed entry blocks the release: phase 3 passes only when every entry that was
   run has passed, so a failure is fixed and its entry run again, and when every entry
@@ -2856,9 +2918,10 @@ terminal per task, for users whose organization turns agent view off (decision D
 | Risk | Effect | Mitigation |
 |---|---|---|
 | Agent view is a research preview | Its screen, keys, or JSON change, or a release breaks background sessions | Depend only on `--bg`, `--name`, `agents --json`, `stop`, `rm`, and `respawn`; record the Claude Code version each spike ran on; option B, one terminal per task, if background sessions stop working (D1) |
-| Starting a session from a session is undocumented | Task sessions cannot start, or keep no transcript | Spike S1, run first; if it fails, option B becomes the design before any code (D1, D10) |
+| Starting a session from a session is undocumented | Task sessions cannot start, or keep no transcript | Spike S1 passed on Windows with Claude Code 2.1.332 (section 7); it is run again when the version or the system differs, and if it fails, option B becomes the design before any code (D1, D10) |
 | Usage grows with each task | A limit is reached in the middle of a review | Ask before a fourth active task; the loop already stops and reports a usage limit |
-| Codex runs at the same time fail, as open issues report | A review round fails | Spike S5 on Windows before any code, and a queue for Codex reviews if it fails (D8); the loop stops the failed round and the task waits for the user |
+| Codex runs at the same time fail, as open issues report | A review round fails | Spike S5 passed for two reviews at once on Windows (section 7); a queue for Codex reviews stays the remedy if more at once interfere (D8); the loop stops a failed round and the task waits for the user |
+| A change adds or edits `.codex/config.toml` in a trusted repository, a task folder included | The change sets the model or the effort of its own review, as S3 showed for the model | The loop reports the review model it finds and tells the reviewer that the change edits a file under `.codex`; a guard is a matter for the loop itself, outside this plan (4.6) |
 | A clean review is a second opinion, not proof | An automatic merge lands a wrong change that nobody looked at | Only under every condition of 4.7, step 2, and never into `main` or `master`; tests written first by a separate agent and locked; the checks on the commit that lands; a review after any rebase onto a moved base; one commit per task, which one `git revert` undoes; the board shows every automatic merge (D5, D7, D13) |
 | An automatic merge comes while the user works in the main folder | A commit of the user's in the seconds between the merge's update of the files and its compare-and-swap takes in the task's change | The merge refuses changes to the paths it touches before it starts; the compare-and-swap refuses a moved base, and the merge then leaves the files as they are; the start approval states the precondition, and the user can set a task to ask (4.7, step 6) |
 | A program creates an ignored file at a path the task adds, in the seconds between the merge's check and its update of the files | Git replaces that file, as it does at any checkout | The merge refuses a file that is there when it checks; the window that is left is named in the start approval of a task that may merge on its own and in the merge question, and such a task can be set to ask (4.7, step 6; 4.10) |
@@ -2884,7 +2947,7 @@ terminal per task, for users whose organization turns agent view off (decision D
 | A copied local file enters a review's scope, the targets of a paths-mode review, or a commit, through a change of ignore rules, a hook, or the review's own arguments | A secret reaches Codex or the base | `.worktreeinclude` is opt-in, and the guide says what a copy exposes. Copied files are checked against the index, a review's scope and its targets, and every committed tree (4.6; 4.7, rule 8) |
 | The switch to `dev` that `task new` offers | `git switch` replaces an ignored file at a path `dev` tracks, or bytes of a tracked file that git does not store | `git switch --no-overwrite-ignore`, which refuses for the first, and a comparison of the bytes on disk before it for the second; `task new` then stops and names the file (4.1) |
 | The task file's request or criteria change after the start approval | The reviewer confirms criteria the user never saw, and the task merges on its own | The gate compares both with the approval record and asks the user when they differ (4.7, step 1) |
-| Claude Code asks before each commit of a background session | No task merges on its own with nobody attached | S6 tries the commit first; if it cannot run without a prompt, the maintainer decides before any code whether D5 stays (section 7) |
+| Claude Code asks before each commit of a background session | No task merges on its own with nobody attached | S6 passed in `auto` mode on Windows: the commit and the merge's two operations ran without a prompt (section 7). Auto mode decides each command as it comes, so a task that is asked after all waits at approval 2, and the board shows it |
 | A purge deletes what git keeps for the worktree alone | A `config.worktree` file, or a commit that only a ref under `refs/worktree`, the worktree's detached `HEAD`, or its reflog reaches, is lost unlisted | The purge's list and its manifest cover the worktree's record in the repository (4.7, step 8) |
 | A task changes a submodule entry | The merge's checks compare files and cannot vouch for a submodule's checkout | `merge` refuses such a change before it writes anything; the task offers the kept branch (4.7, step 6) |
 | The holder of the merge lock died in the middle of a merge | Another task's merge tells the user to remove a lock that guards a half-updated main folder | The lock names its task; while that task's journal shows a step of a merge open, the waiting merge points to its recovery and names no command to remove the lock (4.7, step 7) |
@@ -2899,7 +2962,7 @@ terminal per task, for users whose organization turns agent view off (decision D
 | Two tasks each reject a finding | The second one's rebase conflicts in `docs/reviews/decisions.md`, where both added a row | The conflict is resolved with the user, keeping both rows; a task with a rejected finding asks for its merge in any case (4.9) |
 | A rebase brings a different install command | A command the user did not approve runs | The approved command is recorded; another asks first (4.7, step 5) |
 | A rebase brings in changes to other files only, which can still conflict with the task's change in behavior | The merged commit is not the reviewed tree, and the base can break after both merges | Checks after every rebase onto a moved base; before an automatic merge, a new review after every such rebase; for a merge the user approves, a new review when a file the task changes or an instruction file changed, and the moved base shown in the merge question; both recorded in the report (D13) |
-| Background commands outlive a stopped session | A writer keeps changing a folder during cleanup | The session is deleted with `claude rm` before the folder moves, and the move deletes nothing; S4 checks it |
+| Background commands outlive a stopped or a deleted session: neither `claude stop` nor `claude rm` ended one in phase 0 | A writer keeps changing a folder during cleanup, and on Windows the move that retires the folder is refused | The task session ends its own background commands before it pauses or finishes; the move deletes nothing, and a refused move is reported as a command still running in the folder (4.7, step 8) |
 | A purge fails halfway on Windows | A partly emptied folder in the retired area, no longer a worktree | The branch stays; the next purge removes only an empty folder at the recorded path, and lists anything else for the user |
 | A lasting permission answer in a task session | The rule applies to the whole repository on macOS and Linux | The board says so at every permission prompt and recommends the one-time answer |
 | A long task loses its place, through a compaction, a restart, or a crash between a git step and its record | Steps repeat or are skipped | The status file and the task file hold the state, and the task session reads them first; the status file records each step's expected state before the step runs, and a restart compares it with the repository (4.8) |
@@ -2921,7 +2984,7 @@ sections named carry it out.
 | D6 | The safety invariant | The wording in section 5, with the changes of D5, D7, D13, and D15. |
 | D7 | What to take from the prototype | Its git steps, tests, and report template, and its tests-first stage with its test-author agent (4.2); a changed locked test blocks an automatic merge. Not its Claude review stage. |
 | D8 | Active tasks per repository | Ask before the fourth (4.9). A queue for Codex reviews comes only if spike S5 fails (4.6). |
-| D10 | Phase 0 | Run the six spikes in the order of what each could overturn, S1 and S2, then S6, then S3 and S5, then S4, and stop at the first failure (section 7). At most four Codex runs, three of them reviews, plus a little Claude usage. The spikes' task sessions run in `auto` mode. |
+| D10 | Phase 0 | Run the six spikes in the order of what each could overturn, S1 and S2, then S6, then S3 and S5, then S4, and stop at the first failure (section 7). The spikes' task sessions run in `auto` mode. |
 | D11 | Isolation of the task session | Not isolated, so that each task merges itself (4.7). If spike S6 shows that Claude Code refuses the merge's commands, the alternative takes over: the task session moves into its folder with `EnterWorktree`, the user approves that move for every task, and the control session merges. Claude Code then blocks the session's file edits on paths in the main checkout, its commands whose working directory is the main checkout, and git commands redirected there. That is not isolation of the file system: the worktrees page says that none of these checks tracks which files a shell command writes, so a command that writes into the main checkout without running git there is not refused by them and stays under the user's permission settings, and that a PowerShell command gets only the working-directory check. |
 | D12 | Permission modes of task sessions | `manual`, `acceptEdits`, or `auto`, chosen per task in the start approval with `auto` offered first, and passed with `--permission-mode`. `dontAsk`, in which the task cannot ask for its merge, `plan`, in which it cannot edit, and `bypassPermissions`, for a session nobody watches, are refused (4.2). |
 | D13 | A new review after a rebase | Before an automatic merge, after every rebase onto a moved base. For a merge the user approves, only when the base changed a file the task changes or an instruction file, and the merge question shows how far the base moved. The checks run after every rebase onto a moved base (4.7, step 4). |
@@ -2931,7 +2994,9 @@ sections named carry it out.
 
 The numbers of the decisions do not change between versions of this plan, so that
 the review records can name them. D9 was dropped on 2026-11-24 by the maintainer's
-decision; see section 11. D15 and D16 were added on 2026-11-25.
+decision; see section 11. D15 and D16 were added on 2026-11-25. D10 also limited phase 0
+to four Codex runs; the maintainer removed that limit on 2026-11-30, after phase 0 had
+run.
 
 ## 11. Out of scope
 
@@ -2979,6 +3044,7 @@ Read on 2026-11-24 unless a date is given.
 | https://code.claude.com/docs/en/errors | `CLAUDE_CODE_CHILD_SESSION` and transcript saving; `Workspace not trusted` |
 | https://code.claude.com/docs/en/cross-session-messaging | Messages between local sessions, not used by this design |
 | `claude --help`, Claude Code 2.1.331 | `--bg`, `-w`, `--tmux`, `-n`, the choices of `--permission-mode`, and the `agents`, `attach`, `logs`, `stop`, `rm`, `respawn` commands |
+| Phase 0, run on 2026-11-30 with Claude Code 2.1.332, git 2.56, and Codex CLI 0.171.0 on Windows 11, in a scratch repository with background sessions in `auto` mode | What section 7 records for the six spikes: a background session started from a session's Bash tool, its saved transcript, its listing, and its trust through the main folder; a question and a permission prompt in the listing and their answers; a commit and the merge's two operations with nobody attached; `git worktree move` refused while a session, a shell, or an open file holds the folder; what `claude stop` and `claude rm` leave running; what a forced removal that fails leaves; how `mountvol` and `fsutil reparsepoint query` answer for an ordinary folder and for a junction; a review in a task folder, with and without a made-up `review_model` in the task folder's own `.codex/config.toml`; two reviews at the same time |
 | Runs of git 2.56 in scratch repositories, 2026-11-24 | `git worktree remove` without `--force` deletes an ignored file that is the only copy, and a tracked file's edit hidden by `assume-unchanged`, and exits 0; a rebase replaces an ignored file at a path the base has started to track, and exits 0; `git update-ref -d` with an expected value refuses at another tip and deletes at that one |
 | https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcurrentdirectory | A process's current directory cannot be deleted while the process runs |
 | The prototype, 0.3.0 at `3a7a44b`: `skills/start/SKILL.md`, `worktree.sh`, `tests/worktree.test.sh`, `README.md`, `.github/workflows/tests.yml` | The git steps and their guards, `require_main`, which refuses in a linked worktree, the task flow with `--from`, the install command, and the baseline checks, the report template, and the workflow's pin of macOS's bash 3.2 with the reason its comment gives |
@@ -2991,11 +3057,10 @@ Read on 2026-11-24 unless a date is given.
 | Codex issues #33741, #42447, #43402, #54010, #54017, #63631 | Reported trouble with concurrent Codex runs |
 | Repositories and documentation of claude-squad, ccmanager, Conductor, Crystal and its successor Nimbalyst, Vibe Kanban, uzi, worktrunk, git-worktree-runner, agent-deck, Sculptor, Superset, cmux, the Codex app, the Copilot cloud agent, and Cursor | The survey of section 2: how tools create tasks, show their state, take answers, merge, and clean up; their pain points |
 
-Two statements rest on readings of Codex's source by an assistant, not on a run or on
-documentation: that a trusted worktree reads its own `.codex/config.toml`, and which
-folders the Windows sandbox lets the reviewer read. Spike S3 settles neither in
-full. Of the first it settles something only when its run fails on the made-up model
-name; a run that succeeds leaves it unverified (section 7). Of the second it shows
-one thing, for the sandbox mode and the layout of folders it ran with: that a
+Two statements rested on readings of Codex's source by an assistant, not on a run or
+on documentation: that a trusted worktree reads its own `.codex/config.toml`, and
+which folders the Windows sandbox lets the reviewer read. S3 settled the first for
+Codex 0.171.0: its run failed on the made-up model name (section 7). Of the second it
+showed one thing, for the sandbox mode and the layout of folders it ran with: that a
 reviewer in a task folder could read the main repository's git data. Which other
 folders the reviewer can read, in that mode or another, stays unverified.
