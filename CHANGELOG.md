@@ -356,6 +356,24 @@ template changes. Update to get the fixed check.
 
 ## Documentation only (no update needed)
 
+- 2026-11-25 to 2026-11-30: `docs/PARALLEL_TASKS_PLAN.md`, read once more for gaps.
+  It now says how a task goes on after it was stopped or lost its session, with a
+  `task resume` command; names the states of a task and the command that leaves
+  each; gives the loop's check of copied files a script of its own; lists its test
+  cases one by one;
+  labels the steps of a merge and of a purge so that a reference names one step; and
+  makes the pin of macOS's bash 3.2 in the workflow a part of phase 1. Reviews of
+  that revision then changed more: a merge, its way back, a rebase, a switch to
+  `dev`, and a purge now also protect bytes that git does not store and what git
+  keeps for one worktree alone; a pause has an id and holds a task only until its
+  command is done; a rule that leaves merging to CI ends a task as a kept branch, and
+  the sentence on CI that setup installs is planned to change; the experiments of
+  phase 0 are written in commands that exist before any code; the manual checklist
+  is a numbered list; no task command aborts a rebase, also not at the first
+  conflict; and a new section, 4.10, says what the guards are for and what each step
+  assumes. A last pass put each rule in one place: a table at the start of section 4
+  says where, other passages name that place, and risk rows that said the same are
+  one row.
 - 2026-11-25: `docs/PARALLEL_TASKS_PLAN.md` plans a feature that is not built: several
   tasks in one repository at the same time, each in its own worktree folder and
   branch, each reviewed by the loop and merged into the branch checked out in the
