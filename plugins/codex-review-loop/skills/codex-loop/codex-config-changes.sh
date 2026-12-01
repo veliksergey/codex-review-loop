@@ -82,7 +82,10 @@ entry_staged="$(git diff --cached "${raw[@]}" "$base" -- "$entry" 2>/dev/null)" 
 # Every record below is "<word><tab><path>".
 word_of='function word(s) { return (s ~ /^A/) ? "new" : (s ~ /^D/) ? "deleted" : "modified" }'
 
-records="$(
+# Prints the records. A function, and not the body of the command substitution that
+# reads it: under the bash 3.2 of macOS the script exited 2 while this text, with its
+# comments, stood inside one.
+records_of() {
   { printf '%s\n' "$tracked"; printf '%s\n' "$staged"; } | LC_ALL=C awk -F '\t' "$word_of"'
     NF >= 2 { path = $0; sub(/^[^\t]*\t/, "", path); print word($1) "\t" path }' || exit 1
 
@@ -108,14 +111,15 @@ records="$(
   git "${others[@]}" -z -- "$entry" 2>/dev/null |
     while IFS= read -r -d '' path; do
       if [ -L "$path" ]; then
-        shown="$(git "${others[@]}" -- ":(top,literal)$path" 2>/dev/null |
-          LC_ALL=C awk 'NR == 1')" || exit 1
-        # Without git's form of the name there is no line to print it on.
+        spec=":(top,literal)$path"
+        shown="$(git "${others[@]}" -- "$spec" 2>/dev/null | LC_ALL=C awk 'NR == 1')" || exit 1
+        # Without the name as git prints it there is no line to print it on.
         [ -n "$shown" ] || exit 1
         printf 'new\t%s\n' "$shown"
       fi
     done || exit 1
-)" || fail "cannot put the lists of changed paths together"
+}
+records="$(records_of)" || fail "cannot put the lists of changed paths together"
 
 # One line per path. A path named twice with two words, as deleted and as a file git
 # does not track, exists and differs from the base: it is modified.

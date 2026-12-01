@@ -5,6 +5,26 @@ installed copy only when the version in `plugins/codex-review-loop/.claude-plugi
 changes; see the README's Update section. Documentation changes that need no update
 are listed at the end.
 
+## 0.8.1 — 2026-12-01
+
+A fix for macOS: the check that 0.8.0 added did not run under the bash that macOS comes
+with.
+
+- `codex-config-changes.sh` exited 2 and printed nothing under bash 3.2. Observed on
+  2026-12-01 in this repository's workflow, whose macOS job ran the tests under bash
+  3.2.57: every case of the script's test that expects an answer failed that way, while
+  the same commit passed on Linux. The loop of 0.8.0 stops when that script exits
+  non-zero, so on such a system it would stop before every review; that was not tried on
+  a Mac.
+- The script built its list inside one long command substitution, which also held its
+  comments. That part is now a function, and the command substitution only calls it.
+  What the script prints is unchanged.
+- The check of this fix is the workflow's macOS job, which runs the script's test under
+  that bash.
+
+Update if you run the loop on macOS with the system's bash. On other systems nothing
+changes.
+
 ## 0.8.0 — 2026-11-30
 
 The loop no longer reviews a change under Codex configuration that the change itself
