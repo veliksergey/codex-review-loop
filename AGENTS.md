@@ -15,10 +15,11 @@ Code implements; the Codex CLI reviews read-only. Users install it with
 | `plugins/codex-review-loop/README.md` | The plugin-folder README. Anthropic's directory shows it as the listing; it must stay at least 40 words outside code blocks and describe what the plugin runs, sends, and writes. |
 | `plugins/codex-review-loop/skills/codex-loop/` | The review loop skill, the review prompt sent to Codex, the task file template, the triage file template, the run summary template, and eight scripts: `fingerprint.sh`, the before/after working-tree check; `instruction-changes.sh`, which lists the instruction files a change edits; `codex-config-changes.sh`, which lists what a change does to the `.codex` folders of the repository, and before which the loop stops; `log-dir.sh`, which prints the log folder and stops when another repository with the same folder name already uses it; `task-hash.sh`, which hashes the request and the acceptance criteria of the task file; `mcp-off-flags.sh`, which prints the flag that turns the configured MCP servers off; `tool-flags.sh`, which builds the flags that limit the reviewer's tools and checks them against Codex before a review starts; and `round-facts.sh`, which reads what the reviewer ran from Codex's log and identifies the round by its prompt and commit. |
 | `plugins/codex-review-loop/skills/setup/` | The setup skill and the blocks it installs in users' global files. |
+| `plugins/codex-review-loop/skills/task/` | `worktree.sh`, the git steps of a task that runs in a folder of its own, for the parallel tasks of `docs/PARALLEL_TASKS_PLAN.md`. No skill calls it yet. So far it checks the main folder before a task starts, creates a task's folder and branch, copies the local files a task needs and lists them first, switches the main folder to `dev` under the merge lock, and hashes locked tests. |
 | `plugins/codex-review-loop/agents/` | `finding-checker.md`, the agent the review loop asks for a second look at each finding Claude overrides. Its only tools are `Read`, `Grep`, and `Glob`. |
 | `tests/` | Shell tests; `run-all.sh`, which runs them all and prints one table of the cases that passed, failed, and were skipped; `published-files.sh`, which looks for a home-folder path or an e-mail address in the files git would publish; and repository tooling in Python: `loop_stats.py`, which prints figures about a user's own review runs, `eval_corpus.py`, which builds and checks the evaluation corpus, and `eval_review.py`, which runs a Codex review on a case of the corpus as the loop runs one and scores reviews against the labels, each with its tests. Not shipped with the plugin. |
 | `tests/eval/` | The evaluation corpus: cases that a review can be run on, each a defect case or its control, with a label for each that says what is wrong. `tests/eval/README.md` describes it, and how a review of a case is run, judged, and reported. Not shipped with the plugin. |
-| `.github/workflows/tests.yml` | Runs `tests/run-all.sh` on Linux, macOS, and Windows for a push to `main` and for a pull request. It needs no account and installs nothing. It fetches the whole history, which some cases of the corpus are built from, and sets `EVAL_CORPUS_SLOW=1`, so that every proof of the corpus runs on each system that can run it. |
+| `.github/workflows/tests.yml` | Runs `tests/run-all.sh` on Linux, macOS, and Windows for a push to `main` and for a pull request. It needs no account and installs nothing. It fetches the whole history, which some cases of the corpus are built from, and sets `EVAL_CORPUS_SLOW=1`, so that every proof of the corpus runs on each system that can run it. On macOS it puts `/bin` first on `PATH`, so that every test runs under the bash 3.2 that the system comes with. |
 | `docs/` | User documentation. `docs/reviews/decisions.md` records rejected review findings. |
 
 ## Commands
@@ -39,6 +40,7 @@ There is no build or lint. These are the checks:
 | Round facts script | `bash tests/round-facts.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | MCP flags script | `bash tests/mcp-off-flags.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | Tool flags script | `bash tests/tool-flags.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
+| Worktree script | `bash tests/worktree.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | Agent of the second look | `bash tests/finding-checker.test.sh` | Exit 0, prints `all passed` |
 | Facts of a rebuttal | `bash tests/rebuttal-facts.test.sh` | Exit 0, prints `all passed` |
 | Published files | `bash tests/published-files.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run. Its last case runs `tests/published-files.sh` on this repository |
@@ -146,7 +148,12 @@ matter of the two skills and the agent.
 
 ## Branches
 
-`main` is the only branch so far. No branch policy yet.
+`main` is the released branch: the directory tracks it, and a commit there that changes
+`plugins/` follows the release rule. The parallel tasks of
+`docs/PARALLEL_TASKS_PLAN.md` are built on the branch `parallel-tasks`;
+`docs/PARALLEL_TASKS_STATUS.md` on that branch says how far the build is and what comes
+next. That branch reaches `main` in one merge, which raises the version and adds the
+changelog entry. No other branch policy yet.
 
 ## Review decisions
 
