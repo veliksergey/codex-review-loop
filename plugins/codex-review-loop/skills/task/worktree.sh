@@ -277,13 +277,13 @@ is_git_output() {
         same_bytes "$scratch/expected" "$file"
       else
         [ -L "$file" ] || return 1
-        # The x keeps a line break at the end of either text, which $(...) would cut off.
-        link_text="$(readlink "$file" && printf x)" \
+        # -n: no line break of readlink's own, which macOS's leaves out after a target
+        # that ends in one. The x keeps a line break at the end, which $(...) would cut.
+        link_text="$(readlink -n "$file" && printf x)" \
           || die 5 "cannot read the link $(one_line "$3"); nothing switched"
         blob_text="$(git -C "$top" cat-file blob "$blob" && printf x)" \
           || die 5 "git could not write out its version of $(one_line "$3"); nothing switched"
-        link_text="${link_text%x}"
-        [ "${link_text%$nl}" = "${blob_text%x}" ]
+        [ "${link_text%x}" = "${blob_text%x}" ]
       fi
       ;;
     100644 | 100755)
