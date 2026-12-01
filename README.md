@@ -117,6 +117,7 @@ https://code.claude.com/docs/en/plugins/host-marketplace#grant-access-to-a-priva
 | A different model or effort, once | `/codex-loop --model <slug> --effort xhigh` |
 | A review without web search | `/codex-loop --web off` |
 | A review that may use your own Codex connectors, plugins, and MCP servers | `/codex-loop --allow-tools` |
+| A review of a change that edits a file under a `.codex` folder, which the loop stops before otherwise | `/codex-loop --allow-codex-config` |
 | No review this time | Say "skip review" in your request. |
 
 The short `/codex-loop` works unless you also have a personal skill named
@@ -175,6 +176,10 @@ made. Review logs stay in `~/.claude/codex-reviews/` until you delete them.
   review use your own Codex tools.
 - After each review the loop shows what the reviewer used. It stops if no sandboxed
   command ran, or if a tool that should be off was called.
+- Codex loads a trusted repository's `.codex` folders before it reviews, so a change
+  to a file there could decide how its own review runs. The loop stops before it
+  reviews such a change, and names the files. `--allow-codex-config` lets one review
+  run all the same.
 - Before Claude rejects a finding or moves one below the must-fix line, the plugin's
   agent `finding-checker`, which can read files and nothing else, checks the finding
   without seeing Claude's decision or reasoning, and without your `CLAUDE.md` files,

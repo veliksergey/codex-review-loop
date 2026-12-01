@@ -35,6 +35,7 @@ never commits. Full guide: [GUIDE.md](GUIDE.md).
 | `/codex-loop --effort <level>` | Another reasoning effort, this review only. | A harder look at risky code, for example `--effort xhigh`. |
 | `/codex-loop --web off` | No web search for the reviewer, this review only. | Code you do not want described in a search query. |
 | `/codex-loop --allow-tools` | Lets the reviewer use your own Codex connectors, plugins, and MCP servers, this review only. They are off otherwise. | A review that needs one of those tools. |
+| `/codex-loop --allow-codex-config` | Lets this review run although the change edits a file under a `.codex` folder, which Codex may load before it reviews. The loop stops before such a review otherwise. | After you have read those files yourself. |
 | `/codex-review-loop:setup` | Installs or updates the rule blocks in your global files, showing each change first. | Once per computer, and again after a plugin update. |
 | `/codex-review-loop:setup repo` | Adds `docs/reviews/decisions.md` and an `AGENTS.md` starter to the current repository. | Once per repository, before its first review. |
 | `/codex-review-loop:setup check` | Reports what is installed. Changes nothing. | When the loop does not start or something looks wrong. |
@@ -123,5 +124,6 @@ secrets.
 | Usage limit | Wait for the window, use a cheaper model, or `--rounds 2`. |
 | Stopped: no sandboxed shell command ran | `codex update`, then rerun. The reviewer could not read the code through its sandbox. |
 | Stopped: the reviewer's tools cannot be limited | The message names the tool that is still on, or says what Codex could not show. Turn the connector or server off in your Codex configuration, update Codex, or rerun with `--allow-tools`. |
+| Stopped: the change edits Codex's own configuration | The message names the files under a `.codex` folder that the change adds, edits, or deletes. Read them. Then rerun with `--allow-codex-config`, or set them aside and review the rest. Committing them helps only when the review is of uncommitted changes, not with `--base`. |
 | Stopped: the log folder belongs to another repository | Two repositories share a folder name. Rename one. After moving a repository, delete `repository-root.txt` in its log folder. |
 | `1385` in the log on Windows | https://learn.chatgpt.com/docs/windows/windows-sandbox |

@@ -43,8 +43,10 @@ https://github.com/veliksergey/codex-review-loop
   each such review, `codex mcp list`, to find the MCP servers to turn off and to check
   that none is still enabled, and `codex debug prompt-input`, to check that no tool
   named as one of a connector, a plugin, or an MCP server (`mcp__...`) is offered
-  besides web search; and git commands that read the working tree. It installs
-  nothing. Codex's own tools stay on. Three of them list and read the resources of MCP
+  besides web search; and git commands that read the working tree. Before each review
+  it also lists the files under a `.codex` folder that the change edits, and starts no
+  review of such a change unless you pass `--allow-codex-config`, because Codex loads a
+  trusted repository's `.codex` folders before it reviews. It installs nothing. Codex's own tools stay on. Three of them list and read the resources of MCP
   servers, and no Codex setting that the loop can use turns them off (Codex 0.171.0,
   checked on 2026-11-23); without `--allow-tools`, the loop stops a review whose log
   records a call of one. Claude Code also runs the plugin's agent, `finding-checker`,

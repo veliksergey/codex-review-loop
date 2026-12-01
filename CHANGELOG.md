@@ -5,6 +5,73 @@ installed copy only when the version in `plugins/codex-review-loop/.claude-plugi
 changes; see the README's Update section. Documentation changes that need no update
 are listed at the end.
 
+## 0.8.0 — 2026-11-30
+
+The loop no longer reviews a change under Codex configuration that the change itself
+brings. An experiment for the parallel-tasks plan found the defect.
+
+- Codex loads the `.codex` folders of a repository it trusts: OpenAI's configuration
+  reference says that an untrusted project skips the "project-scoped .codex/ layers,
+  including project-local config, hooks, and rules" (read 2026-11-24). So a change that
+  added or edited a file there could decide how its own review ran. Observed on
+  2026-11-30 with Codex CLI 0.171.0: an untracked `.codex/config.toml` in a trusted
+  repository set `review_model` to a name that does not exist, and the review failed
+  with an error that named it, so Codex had read the file. Until now the loop only
+  told the reviewer that the change edits such a file.
+- The new script `codex-config-changes.sh` lists what a change does to the `.codex`
+  folders of the repository, as far as git shows it, compared with `HEAD`, or with the
+  merge base in branch mode: a file under one that it adds, edits, or deletes, in the
+  working tree, in the index, or not tracked yet; and an entry named `.codex` that is
+  itself a link or another repository. It writes a path as git writes it: unless the
+  user's `core.quotePath` says otherwise, in quotes and with a byte outside ASCII as a
+  number, so that two names stay apart in the loop's messages and records. When it
+  cannot make the comparison, as when git warns that it could not read a folder, it
+  lists nothing and exits non-zero, and the loop stops.
+- The loop runs it before the first Codex command of a run, and in every round after
+  the round's first fingerprint and again right before the review starts, a rebuttal's
+  too. When it lists a path, the loop starts no Codex command: it stops, names the
+  paths, and says what to do.
+- New option `--allow-codex-config`: one review runs although the change touches such
+  a path. Claude never passes it by itself. The loop writes the paths to
+  `<run>-round<N>-codex-config.txt` in the log folder before the review starts, and
+  the triage file and the final report say that the user allowed the review, also when
+  it failed.
+- `codex login status` loads the same configuration, so the loop runs the check before
+  it. When that command prints `Error loading configuration`, the loop now tells the
+  user the reason Codex gives and stops, where it sent the user to `codex login`
+  before. It does not repeat a line of a file that Codex quotes in that message, which
+  can hold a token.
+- What the check does not do. It lists a `.codex` folder anywhere in the repository,
+  whether or not Codex trusts the repository, in any case of its letters where git
+  records that the file system ignores case, and does not work out which of them Codex
+  would load. It does not see what git does not show as part of a change: a file that
+  git ignores, and an edit that the assume-unchanged or the skip-worktree flag, or a
+  clean filter, hides from git's diffs. Codex reads the folder from disk, so it may
+  load such content all the same, which was not tried; git delivers none of these
+  with a branch: each is made on the user's own computer, by the user or by something
+  that runs there, such as the repository's checks. It follows no
+  link out of a `.codex` folder, and it does not look inside a submodule. A file saved
+  between the last check and the start of Codex is not kept out: when the difference
+  is still there at the end of the round, the two fingerprints differ and the loop
+  discards that review.
+- `tests/codex-config-changes.test.sh` tests the script: new, modified, staged,
+  deleted, and untracked files; a staged edit behind an unchanged file; an entry named
+  `.codex` that is another repository, and one that is a link, also under a folder
+  whose name git prints in quotes; a folder below the root; a folder in other capitals,
+  under both records of `core.ignorecase`; a caller that turned git's pathspec magic
+  off, one that turned git's tracing on, and one whose setting makes git warn about
+  something else; an entry of another repository, named `.codex` or below a `.codex`
+  folder, that changes while git is told to pass over submodules; names that differ
+  only in a tab and a line break; a name with a byte outside ASCII, as git escapes it
+  and as it is; the limits, an ignored file and an edit hidden by a flag, which are not
+  listed; a file that a sparse checkout left out; branch mode; and the cases in which
+  it must exit non-zero, a folder that git may not list among them. Its fixtures clear
+  the git variables of a caller's environment and name their own empty ignore file, and
+  its last case runs the file with a caller's index and a caller's ignore rules.
+
+Update to get the check. In a repository whose change touches a `.codex` folder, the
+loop now stops where it ran before.
+
 ## 0.7.0 — 2026-11-23
 
 A second look at each finding Claude overrides, and a rebuttal from Codex before a

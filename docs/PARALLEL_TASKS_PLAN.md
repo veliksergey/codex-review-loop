@@ -718,7 +718,7 @@ reads the base's instruction files again when it starts, and applies the stricte
 what they say then and of this setting (4.7, step 6).
 
 One rule of the second kind comes from this plugin's own setup: the sentence on CI
-in the block it installs in `~/.claude/CLAUDE.md`. Release 0.8.0 changes that
+in the block it installs in `~/.claude/CLAUDE.md`. Release 0.9.0 changes that
 sentence in the template, so that it permits a task's local merge as the user said in
 its start approval or in its merge approval (section 5 has the wording; section 6),
 and with the new block `task new` offers both ways to merge. With the block of an
@@ -941,12 +941,12 @@ table, so the board's facts are tested and only its layout is written by Claude.
   one of them. Which runs are the task's is told by a record that the loop itself
   writes, and the record rests on a run id that no other run can share. Today the
   loop takes its run id from the clock, to the second, so two runs that start in one
-  log folder in the same second would write the same files. From 0.8.0 every run of
+  log folder in the same second would write the same files. From 0.9.0 every run of
   the loop, whoever started it, takes its id from a new script, `run-id.sh`
   (section 6): the script takes the time, reserves it by creating the folder
   `<RUN>.run` in the log folder, which `mkdir` creates or refuses in one step, and
   takes a later time when the folder is there already, or when any file of the log
-  folder already begins with that id, as the files of a run made before 0.8.0 do,
+  folder already begins with that id, as the files of a run made before 0.9.0 do,
   which has no such folder. `task-run` starts the loop
   with a new argument, `--task <task id>`, which the loop hands to that script: the
   script then writes the run's owner file, `<RUN>.run/owner` with the task's id on
@@ -977,9 +977,10 @@ table, so the board's facts are tested and only its layout is written by Claude.
   so, and S3 showed it with 0.171.0, where a made-up model name in an untracked file of
   the task folder made the review fail (section 7). So a change under review can set the
   model that reviews it, in a task folder as in any trusted repository the loop runs in.
-  The loop reports the review model it finds and tells the reviewer that the change
-  edits a file under `.codex`; a guard against it is a matter for the loop itself,
-  outside this plan. A worktree moved by hand still finds the repository through its
+  Since 0.8.0 the loop
+  starts no review of a change that edits a file under a `.codex` folder, unless the
+  user passes `--allow-codex-config`; a task whose change does so stops there and
+  asks the user (4.8). A worktree moved by hand still finds the repository through its
   `.git` file, which holds an absolute path by default, but the repository's record of
   it still names the old path: the git-worktree manual says the main worktree then
   cannot find it, and Codex 0.171.0 checks that record too, so it does not apply the
@@ -2235,7 +2236,7 @@ showed no refusal and no prompt (section 7).
 | `.github/workflows/tests.yml` | The macOS job puts `/bin` first on its `PATH`, so that every test runs under the bash 3.2 a Mac comes with (section 8). |
 | `README.md`, `plugins/codex-review-loop/README.md`, `docs/GUIDE.md`, `docs/CHEATSHEET.md` | The task commands, their safety properties, and the guide's section 10 rewritten around them. |
 | `AGENTS.md` | The layout table, the checks, the plugin-load row (`Skills (4)` and `Agents (2)  finding-checker, test-author`), the invariant of section 5, and in "Directory listing" the front matter checked before a release, as "the front matter of the four skills and the two agents" in place of "of the two skills and the agent". |
-| `CHANGELOG.md`, `plugin.json` | 0.8.0, a minor release: new behavior. |
+| `CHANGELOG.md`, `plugin.json` | 0.9.0, a minor release: new behavior. |
 
 Of the setup skill's templates only that one sentence changes: the task-file rule
 they install already names the task folder's own log folder.
@@ -2243,7 +2244,7 @@ they install already names the task folder's own log folder.
 ## 7. Phases
 
 Phases 1 to 3 each end with the repository's checks and a review by the loop. They
-are steps of one change, released together as 0.8.0: the maintainer commits when
+are steps of one change, released together as 0.9.0: the maintainer commits when
 phase 3 passes, in one commit with the version and the changelog entry, as the
 release rule of `AGENTS.md` asks. A phase committed on its own follows the same rule
 in its own commit. Phase 2 updates the row of `AGENTS.md`'s checks that counts the
@@ -2354,7 +2355,7 @@ writes; `run-id.sh` with its tests; the
 loop's calls of `run-id.sh`, `copied-files.sh`, and `pause-request.sh`, and its
 argument `--task`; and the templates.
 
-**Phase 3: release 0.8.0.** Documentation, the invariant of section 5, the version,
+**Phase 3: release 0.9.0.** Documentation, the invariant of section 5, the version,
 and the end-to-end checklist of section 8 on each system it can run on.
 
 **Later, each on the maintainer's word:** a board file that updates itself; the
@@ -2722,7 +2723,7 @@ terminal per task, for users whose organization turns agent view off (decision D
     - A run started by hand and a run of the task, started with the clock held at
       the same second in one log folder, which get different ids, and of which only
       the task's has an owner file.
-    - A run started with the clock held at the time of a run made before 0.8.0,
+    - A run started with the clock held at the time of a run made before 0.9.0,
       whose files have no folder that reserves their id: the new run takes another
       id, and the old files stay as they were.
     - `task resume` of a task with an open pause request, which starts nothing and
@@ -2921,7 +2922,7 @@ terminal per task, for users whose organization turns agent view off (decision D
 | Starting a session from a session is undocumented | Task sessions cannot start, or keep no transcript | Spike S1 passed on Windows with Claude Code 2.1.332 (section 7); it is run again when the version or the system differs, and if it fails, option B becomes the design before any code (D1, D10) |
 | Usage grows with each task | A limit is reached in the middle of a review | Ask before a fourth active task; the loop already stops and reports a usage limit |
 | Codex runs at the same time fail, as open issues report | A review round fails | Spike S5 passed for two reviews at once on Windows (section 7); a queue for Codex reviews stays the remedy if more at once interfere (D8); the loop stops a failed round and the task waits for the user |
-| A change adds or edits `.codex/config.toml` in a trusted repository, a task folder included | The change sets the model or the effort of its own review, as S3 showed for the model | The loop reports the review model it finds and tells the reviewer that the change edits a file under `.codex`; a guard is a matter for the loop itself, outside this plan (4.6) |
+| A change adds or edits `.codex/config.toml` in a trusted repository, a task folder included | The change sets the model or the effort of its own review, as S3 showed for the model | Since 0.8.0 the loop starts no review of such a change unless the user passes `--allow-codex-config`; a task then stops and asks the user (4.6) |
 | A clean review is a second opinion, not proof | An automatic merge lands a wrong change that nobody looked at | Only under every condition of 4.7, step 2, and never into `main` or `master`; tests written first by a separate agent and locked; the checks on the commit that lands; a review after any rebase onto a moved base; one commit per task, which one `git revert` undoes; the board shows every automatic merge (D5, D7, D13) |
 | An automatic merge comes while the user works in the main folder | A commit of the user's in the seconds between the merge's update of the files and its compare-and-swap takes in the task's change | The merge refuses changes to the paths it touches before it starts; the compare-and-swap refuses a moved base, and the merge then leaves the files as they are; the start approval states the precondition, and the user can set a task to ask (4.7, step 6) |
 | A program creates an ignored file at a path the task adds, in the seconds between the merge's check and its update of the files | Git replaces that file, as it does at any checkout | The merge refuses a file that is there when it checks; the window that is left is named in the start approval of a task that may merge on its own and in the merge question, and such a task can be set to ask (4.7, step 6; 4.10) |

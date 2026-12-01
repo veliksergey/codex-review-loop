@@ -13,7 +13,7 @@ Code implements; the Codex CLI reviews read-only. Users install it with
 | `.claude-plugin/marketplace.json` | Marketplace catalog with one entry, `codex-review-loop`. |
 | `plugins/codex-review-loop/.claude-plugin/plugin.json` | Plugin manifest, including `version`. |
 | `plugins/codex-review-loop/README.md` | The plugin-folder README. Anthropic's directory shows it as the listing; it must stay at least 40 words outside code blocks and describe what the plugin runs, sends, and writes. |
-| `plugins/codex-review-loop/skills/codex-loop/` | The review loop skill, the review prompt sent to Codex, the task file template, the triage file template, the run summary template, and seven scripts: `fingerprint.sh`, the before/after working-tree check; `instruction-changes.sh`, which lists the instruction files a change edits; `log-dir.sh`, which prints the log folder and stops when another repository with the same folder name already uses it; `task-hash.sh`, which hashes the request and the acceptance criteria of the task file; `mcp-off-flags.sh`, which prints the flag that turns the configured MCP servers off; `tool-flags.sh`, which builds the flags that limit the reviewer's tools and checks them against Codex before a review starts; and `round-facts.sh`, which reads what the reviewer ran from Codex's log and identifies the round by its prompt and commit. |
+| `plugins/codex-review-loop/skills/codex-loop/` | The review loop skill, the review prompt sent to Codex, the task file template, the triage file template, the run summary template, and eight scripts: `fingerprint.sh`, the before/after working-tree check; `instruction-changes.sh`, which lists the instruction files a change edits; `codex-config-changes.sh`, which lists what a change does to the `.codex` folders of the repository, and before which the loop stops; `log-dir.sh`, which prints the log folder and stops when another repository with the same folder name already uses it; `task-hash.sh`, which hashes the request and the acceptance criteria of the task file; `mcp-off-flags.sh`, which prints the flag that turns the configured MCP servers off; `tool-flags.sh`, which builds the flags that limit the reviewer's tools and checks them against Codex before a review starts; and `round-facts.sh`, which reads what the reviewer ran from Codex's log and identifies the round by its prompt and commit. |
 | `plugins/codex-review-loop/skills/setup/` | The setup skill and the blocks it installs in users' global files. |
 | `plugins/codex-review-loop/agents/` | `finding-checker.md`, the agent the review loop asks for a second look at each finding Claude overrides. Its only tools are `Read`, `Grep`, and `Glob`. |
 | `tests/` | Shell tests; `run-all.sh`, which runs them all and prints one table of the cases that passed, failed, and were skipped; `published-files.sh`, which looks for a home-folder path or an e-mail address in the files git would publish; and repository tooling in Python: `loop_stats.py`, which prints figures about a user's own review runs, `eval_corpus.py`, which builds and checks the evaluation corpus, and `eval_review.py`, which runs a Codex review on a case of the corpus as the loop runs one and scores reviews against the labels, each with its tests. Not shipped with the plugin. |
@@ -32,6 +32,7 @@ There is no build or lint. These are the checks:
 | Plugin loads with both skills and its agent | `claude --plugin-dir ./plugins/codex-review-loop plugin details codex-review-loop` | Lists `Skills (2)  codex-loop, setup` and `Agents (1)  finding-checker` |
 | Fingerprint script | `bash tests/fingerprint.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | Instruction files script | `bash tests/instruction-changes.test.sh` | Exit 0, prints `all passed` |
+| Codex configuration script | `bash tests/codex-config-changes.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | Log folder script | `bash tests/log-dir.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | Task hash script | `bash tests/task-hash.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run |
 | Statistics script | `bash tests/loop-stats.test.sh` | Exit 0, prints `all passed`, followed by a skip count where a case cannot run. Without Python 3.8 or newer the whole test is one skip |
@@ -115,7 +116,9 @@ changes under "Documentation only".
   `-c 'sandbox_mode="read-only"'`; a review runs with Codex's connectors other than
   web search, its plugins, and its MCP servers turned off unless the user passes
   `--allow-tools`; the loop stops a review in which no sandboxed command ran or a tool
-  that should be off was called; the loop fingerprints the tree before and after each
+  that should be off was called; the loop starts no review of a change that adds,
+  edits, or deletes a file under a `.codex` folder of the repository unless the user
+  passes `--allow-codex-config`; the loop fingerprints the tree before and after each
   round; a rebuttal is a review and keeps each of these guarantees; the agent of the
   second look has only `Read`, `Grep`, and `Glob`, starts without the user's, the
   project's, and local `CLAUDE.md` files, though managed policy files that an

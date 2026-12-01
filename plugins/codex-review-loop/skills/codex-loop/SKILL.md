@@ -1,8 +1,8 @@
 ---
 name: codex-loop
 description: Run the Codex (ChatGPT) code-review loop on the current uncommitted changes, on a branch compared with a base, or on specific files and folders; a target with no uncommitted changes is audited as existing code without a task file. Codex reviews read-only against the user's request in the task file; Claude verifies every finding, fixes valid P0-P2 findings with regression tests, lists P3 items for the user, and re-reviews, up to 3 rounds. Use after finishing an implementation task in a git repository, or when the user asks for a Codex review, a ChatGPT review, a second opinion, or a review loop.
-argument-hint: "[paths...] [--base <ref>] [--focus \"text\"] [--rounds N] [--model <slug>] [--effort <level>] [--web cached|live|off] [--allow-tools] [--report-only]"
-allowed-tools: Bash(codex login status), Bash(git rev-parse --show-toplevel), Bash(git status --short --untracked-files=all), Bash(git diff), Bash(git diff --cached), Bash(bash "${CLAUDE_SKILL_DIR}/fingerprint.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/tool-flags.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/tool-flags.sh" live), Bash(bash "${CLAUDE_SKILL_DIR}/tool-flags.sh" off), Bash(bash "${CLAUDE_SKILL_DIR}/round-facts.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/log-dir.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/instruction-changes.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/task-hash.sh"), Bash(date +%Y%m%d-%H%M%S), Bash(wc -l), Read, Edit(~/.claude/codex-reviews/**), Edit(docs/reviews/decisions.md), Grep, Glob
+argument-hint: "[paths...] [--base <ref>] [--focus \"text\"] [--rounds N] [--model <slug>] [--effort <level>] [--web cached|live|off] [--allow-tools] [--allow-codex-config] [--report-only]"
+allowed-tools: Bash(codex login status), Bash(git rev-parse --show-toplevel), Bash(git status --short --untracked-files=all), Bash(git diff), Bash(git diff --cached), Bash(bash "${CLAUDE_SKILL_DIR}/fingerprint.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/tool-flags.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/tool-flags.sh" live), Bash(bash "${CLAUDE_SKILL_DIR}/tool-flags.sh" off), Bash(bash "${CLAUDE_SKILL_DIR}/round-facts.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/log-dir.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/instruction-changes.sh"), Bash(bash "${CLAUDE_SKILL_DIR}/codex-config-changes.sh" *), Bash(bash "${CLAUDE_SKILL_DIR}/task-hash.sh"), Bash(date +%Y%m%d-%H%M%S), Bash(wc -l), Read, Edit(~/.claude/codex-reviews/**), Edit(docs/reviews/decisions.md), Grep, Glob
 ---
 
 # Codex review loop
@@ -32,11 +32,13 @@ Arguments received: `$ARGUMENTS`
 | `--effort <level>` | Reasoning effort for this review, passed as `-c model_reasoning_effort="<level>"`. One of `low`, `medium`, `high`, `xhigh`; some models accept more levels such as `max` or `ultra`. | `model_reasoning_effort` from config, else the Codex default |
 | `--web <mode>` | Web search for this review: `cached`, `live`, or `off`. `off` leaves the reviewer without a web tool. | `cached` |
 | `--allow-tools` | Let the reviewer use the connectors, plugins, and MCP servers of the user's own Codex setup in this review. | off: those tools are turned off |
+| `--allow-codex-config` | Let the review run although the change under review touches a `.codex` folder of the repository, which Codex may load before it reviews (step 4). | off: the loop stops before such a review |
 | `--report-only` | One round, show the findings, change nothing. | off |
 
 `--web off` and `--allow-tools` cannot be combined: the user's own connectors include
-web search. If both are given, stop and ask the user to drop one. Never add `--web` or
-`--allow-tools` yourself; use them only when the user gave them for this run.
+web search. If both are given, stop and ask the user to drop one. Never add `--web`,
+`--allow-tools`, or `--allow-codex-config` yourself; use them only when the user gave
+them for this run.
 
 Scope modes, all built from [review-prompt.md](review-prompt.md) in this skill's
 directory (`${CLAUDE_SKILL_DIR}/review-prompt.md`):
@@ -61,8 +63,20 @@ Stop and tell the user if one fails.
    repository with the same folder name already uses that folder, because the two
    would share one task file and one set of logs. Show its message and stop, without
    reading or writing anything in that folder.
-2. `codex login status` must print `Logged in`. Otherwise tell the user to run
-   `!codex login` and stop.
+2. First run the check of step 4, "Check that the change does not configure its own
+   review", in branch mode with `<ref>` as the script's argument. When it prints paths,
+   stop here unless the user passed `--allow-codex-config`; with the flag, name the
+   paths to the user and go on. No file is written for this first check: no round
+   exists yet. `codex login status` reads the repository's Codex configuration
+   too: observed on 2026-11-30 with Codex CLI 0.171.0, it printed
+   `Error loading configuration` and exited 1 for a `.codex/config.toml` that does not
+   parse. Then `codex login status` must print `Logged in`. When it prints
+   `Error loading configuration` instead, Codex could not load its configuration, and
+   signing in would not help: tell the user the reason the message gives, with the file
+   and the line it names, and stop. Do not repeat a line of a file that the message
+   quotes: for a file that does not parse, Codex prints the line where it stopped
+   reading (observed on 2026-12-01 with Codex CLI 0.171.0), and such a line can hold a
+   token. Otherwise tell the user to run `!codex login` and stop.
 3. The repository's documented checks must pass on the current tree. Read the
    repository's `AGENTS.md` and `CLAUDE.md` for the exact commands, for example
    `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`. Do not send failing code
@@ -128,6 +142,8 @@ Files in `LOG_DIR`:
   - `<RUN>-round<N>-rebuttal-prompt.md`, `-rebuttal-codex.md`, and
     `-rebuttal-codex.log`: the same three files for the round's rebuttal, when step 6
     runs one.
+  - `<RUN>-round<N>-codex-config.txt`: only when the user passed `--allow-codex-config`
+    and the check of step 4 listed paths for the round: the lines it printed.
 - `<RUN>-summary.json`: the run in a fixed shape, written at the final report.
 
 ## 4. Run a round
@@ -144,6 +160,74 @@ written before every round and before the final report. It prints a hash of the 
 and the acceptance criteria. Keep the first value. A later value that differs means one
 of the two changed during this run: tell the user at once, show both sections as they
 now stand, and name the change in the final report. If it exits non-zero, stop.
+
+### Check that the change does not configure its own review
+
+Codex loads the `.codex` folders of a repository it trusts: OpenAI's configuration
+reference says that an untrusted project skips the "project-scoped .codex/ layers,
+including project-local config, hooks, and rules" (read 2026-11-24). A change that adds
+or edits a file there can therefore decide how its own review runs. Observed on
+2026-11-30 with Codex CLI 0.171.0: an untracked `.codex/config.toml` in a trusted
+repository set `review_model` to a name that does not exist, and the review failed
+with an error that named it. So Codex had read the file; no review ran under it.
+
+`bash "${CLAUDE_SKILL_DIR}/codex-config-changes.sh"`, run exactly as written, and in
+branch mode with the round's `<base>` as its one argument, prints `none`, or one line
+for each path the change touches there, as far as git shows it: a file under a
+`.codex` folder that it adds, edits, or deletes, in the working tree or in the index,
+or that git does not track yet; and an entry named `.codex` that is itself a link or
+another repository. If it exits non-zero, stop and report its message.
+
+Run it:
+
+- once in step 2, before the first Codex command of the run;
+- in every round after you have recorded the round's first fingerprint and before you
+  get the tool flags, because `tool-flags.sh` runs Codex commands too. One Codex
+  command, `codex login status`, was seen to read this configuration (step 2); whether
+  the two that `tool-flags.sh` runs do was not tried;
+- again as the last thing before every `codex exec review` command, a round's and a
+  rebuttal's.
+
+What it prints decides:
+
+- `none`: go on.
+- Paths, and the user did not pass `--allow-codex-config`: stop the loop before any
+  further Codex command. Show the user the lines, and say that Codex may load these
+  files before it reviews them, so that review could not vouch for itself. The user can
+  read the files and run the loop again with `--allow-codex-config`, or take them out
+  of the change first: set them aside, or, when the review is of uncommitted changes,
+  commit them. In branch mode a commit on the branch is still part of the change.
+- Paths, and the user passed `--allow-codex-config`: name them to the user and go on.
+  In a round, first write the lines to `$LOG_DIR/$RUN-round$N-codex-config.txt` with
+  the Write tool; the check of step 2 writes no file, since `RUN` and the round do not
+  exist yet. That file is the record that the user allowed this review although the
+  change touches these paths, and it is there also when the review fails and no
+  triage file is written. The triage file, the final report, and the report of a round
+  that failed say so, and say that Codex may have loaded the files (steps 6 and 8).
+
+Between the last check and the start of Codex a file can still be saved, and nothing
+keeps that review from starting. When the difference is still there at the end of the
+round, the second fingerprint differs from the first, and the loop stops and discards
+the review, as it does for any change during a round. A file that was changed and put
+back before the second fingerprint is not seen: the fingerprint compares two moments,
+not what happened between them.
+
+What the check does not do:
+
+- It does not work out which files Codex loads. It lists a path under any `.codex`
+  folder of the repository, whichever folder it is in, and whether or not Codex trusts
+  the repository. Where git records that the file system ignores case
+  (`core.ignorecase`), a folder counts as `.codex` in any case of its letters. So a
+  listed file is one Codex may load, not one it is known to have loaded.
+- It does not see what git does not show as part of a change: a file that git ignores,
+  and an edit that the assume-unchanged or the skip-worktree flag, or a clean filter,
+  hides from git's diffs. Codex reads the folder from disk, so it may load such content
+  all the same; that was not tried. Git delivers none of these with a branch: each
+  is made on this computer, by the user or by something that runs here, the
+  repository's own checks among them.
+- It follows no link out of a `.codex` folder: when a file there is a link to a file
+  elsewhere, a change to that other file is not listed. And it does not look inside a
+  submodule or another repository within this one.
 
 ### Build the prompt
 
@@ -610,6 +694,9 @@ parts:
   `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json`; write `unknown` when that path
   does not resolve because the skill was installed by hand. A round with a rebuttal
   has a second judge record, of the rebuttal.
+- When the check of step 4 listed paths and the round ran because the user passed
+  `--allow-codex-config`: the lines of the round's `-codex-config.txt`, and that the
+  user allowed this review although Codex may have loaded those files.
 
 ## 7. Close the round
 
@@ -682,6 +769,10 @@ Then, in this order:
 2. Rounds table: round, model, findings by severity, fixed, rejected, deferred, and
    what the reviewer used: shell commands that ran, web searches, other tool calls.
    Say which tools the run allowed: the default, `--web <mode>`, or `--allow-tools`.
+         When the check of step 4 listed paths and a round ran because the user passed
+   `--allow-codex-config`, say so and name them, also for a round whose review failed:
+   the user allowed that review although the change touches them, and Codex may have
+   loaded them.
    List a rebuttal under its round, with what it used and how each of its findings
    ended.
 3. Requirement checklist: each acceptance criterion with its final state and who
@@ -709,6 +800,9 @@ Then, in this order:
   list and read the resources of MCP servers, and no setting that the loop can use
   turns them off; in a run without `--allow-tools`, a call of one that the log records
   stops the review, as step 4 says.
+- A review does not run under Codex configuration that the change itself adds or
+  edits, unless the user passed `--allow-codex-config` for this run (step 4). Never
+  move, rename, or delete a file under `.codex` to get a review past that check.
 - Never weaken tests, types, validation, or lint rules to satisfy a finding.
 - Never paste `.env` values, tokens, or connection strings into a prompt, log, or
   report. The task file is sent to Codex in full: keep secrets out of it.
@@ -730,4 +824,5 @@ short `/codex-loop` also works unless a personal skill of the same name exists.
 /codex-loop features/auth --rounds 2 --model <slug> --effort xhigh
 /codex-loop --web off
 /codex-loop --allow-tools
+/codex-loop --allow-codex-config
 ```
