@@ -80,6 +80,24 @@ branch_of() {
   printf '%s\n' "${ref#refs/heads/}"
 }
 has_branch() { git -C "$top" show-ref --verify --quiet "refs/heads/$1"; }
+# names_branch <file> <branch>: true when <file> names <branch> as git reads the branch
+# of a rebase or a bisect: without the line breaks at its end, and with or without
+# refs/heads/ before it.
+names_branch() {
+  local name
+  [ -f "$1" ] || return 1
+  name="$(cat -- "$1")" || return 1
+  [ "${name#refs/heads/}" = "$2" ]
+}
+# in_use_by <git folder> <branch>: true when the worktree of that git folder rebases or
+# bisects <branch>, or rebases a branch whose rebase will move <branch> (--update-refs):
+# git counts the branch as in use there (branch.c, prepare_checked_out_branches).
+in_use_by() {
+  names_branch "$1/rebase-merge/head-name" "$2" && return 0
+  { [ ! -e "$1/rebase-apply/applying" ] && names_branch "$1/rebase-apply/head-name" "$2"; } && return 0
+  { [ -e "$1/BISECT_LOG" ] && names_branch "$1/BISECT_START" "$2"; } && return 0
+  [ -f "$1/rebase-merge/update-refs" ] && grep -qxF -- "refs/heads/$2" "$1/rebase-merge/update-refs"
+}
 # A line break as a variable, so that no expansion below depends on how a version of
 # bash reads an escape inside "${...}".
 nl='
@@ -685,6 +703,34 @@ cmd_copy_local() {
   printf 'COPIED_COUNT=%s\n' "$count"
 }
 
+# as_before: true when every path that the switch writes is as its checks recorded it:
+# nothing at or below a path that dev adds, no folder that was absent, a file that was
+# absent still absent, and each other one still what git writes out, by type, mode, bytes.
+as_before() {
+  local meta path old_mode new_mode old_blob new_blob status kind
+  if [ "$added" -gt 0 ]; then
+    xargs -0 git -c core.longpaths=true --literal-pathspecs -C "$top" ls-files -z --others -- \
+      < "$scratch/added" > "$scratch/taken" || die 5 "cannot list the files git does not track; look at $top"
+    [ ! -s "$scratch/taken" ] || return 1
+  fi
+  while IFS= read -r -d '' path; do
+    { [ ! -e "$top/$path" ] && [ ! -L "$top/$path" ]; } || return 1
+  done < "$scratch/absent"
+  # The record holds one line for each path that dev changes or deletes, in this order.
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths that differ; look at $top"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    old_mode="${old_mode#:}"
+    [ "$old_mode" != 000000 ] || continue
+    IFS= read -r kind <&3 || die 5 "cannot read what the checks found; look at $top"
+    if [ "$kind" = absent ]; then
+      { [ ! -e "$top/$path" ] && [ ! -L "$top/$path" ]; } || return 1
+    else
+      is_git_output "$old_mode" "$old_blob" "$path" || return 1
+    fi
+  done < "$scratch/differs" 3< "$scratch/kinds"
+}
+
 # The guarded switch of the main folder to dev. A clean status does not make a switch
 # safe: git replaces an ignored file at a path dev tracks, and a tracked file whose
 # bytes git does not store, without asking, and it writes through a link or a mount
@@ -692,7 +738,8 @@ cmd_copy_local() {
 cmd_switch() {
   [ $# -eq 0 ] || usage
   local target=dev from st meta path old_mode new_mode old_blob new_blob status
-  local added=0 stopped="" seen="//" there target_sha now record wait="${WORKTREE_LOCK_WAIT:-180}"
+  local added=0 stopped="" seen="//" there admin target_sha now record wait="${WORKTREE_LOCK_WAIT:-180}"
+  local magic tracked behind left=""
   require_main
   require_branch
   from="$branch"
@@ -704,7 +751,7 @@ cmd_switch() {
   esac
   take_lock "$(common_dir "$top")/codex-review-loop-merge-lock" "task new" switch "$wait"
   # The switch below puts HEAD on dev itself, so it asks what git would ask: dev must not
-  # be checked out in another worktree.
+  # be in use by another worktree, checked out there or in a rebase or a bisect.
   new_scratch
   git -C "$top" worktree list --porcelain -z > "$scratch/worktree-list" \
     || die 5 "cannot list the repository's worktrees; nothing switched"
@@ -712,11 +759,23 @@ cmd_switch() {
     [ "$record" != "branch refs/heads/$target" ] \
       || die 3 "the branch $target is checked out in another worktree; nothing switched"
   done < "$scratch/worktree-list"
+  # A rebase or a bisect there detaches HEAD, so the list above shows no branch for it.
+  # Git reads each entry of worktrees/ in the common git folder with a gitdir file.
+  admin="$(common_dir "$top")/worktrees"
+  for there in "$admin"/* "$admin"/.[!.]* "$admin"/..?*; do
+    if [ -s "$there/gitdir" ] && in_use_by "$there" "$target"; then
+      die 3 "the branch $target is in a rebase or a bisect in another worktree; nothing switched"
+    fi
+  done
   # Under the lock, because a merge changes these files and this branch.
   require_branch
   [ "$branch" = "$from" ] || die 3 "the main folder left the branch $from while this waited; nothing switched"
   st="$(git -C "$top" status --porcelain --untracked-files=no)" || die 5 "git status failed in $top"
   [ -z "$st" ] || die 3 "the main folder has uncommitted changes; nothing switched"
+  # A switch applies the rules of a sparse checkout to every path, beyond the paths that
+  # differ, which are all that the checks below cover.
+  [ "$(git -C "$top" config --type=bool --get core.sparseCheckout || true)" != true ] \
+    || die 3 "the main folder has a sparse checkout, whose rules a switch applies beyond the paths these checks cover; nothing switched. Switch it to $target yourself"
   core_symlinks="$(git -C "$top" config --type=bool --get core.symlinks || true)"
   core_filemode="$(git -C "$top" config --type=bool --get core.filemode || true)"
   new_scratch
@@ -727,6 +786,9 @@ cmd_switch() {
   git -C "$top" diff-tree -r -z --no-renames --raw "$head" "$target_sha" > "$scratch/differs" \
     || die 5 "cannot compare $from with $target; nothing switched"
   : > "$scratch/added"
+  : > "$scratch/absent"
+  : > "$scratch/deleted"
+  : > "$scratch/kinds"
   while IFS= read -r -d '' meta; do
     IFS= read -r -d '' path || die 5 "cannot read the paths that differ; nothing switched"
     read -r old_mode new_mode old_blob new_blob status <<< "$meta"
@@ -763,6 +825,9 @@ cmd_switch() {
         grep -qxF -- "$(physical "$there")" "$scratch/mounts"; then
         printf 'MOUNT_POINT=%s\n' "$(one_line "$parent")"
         stopped=yes
+      elif [ ! -e "$there" ]; then
+        # A folder that is not there yet: one the switch makes, also when it fails later.
+        printf '%s\0' "$parent" >> "$scratch/absent"
       fi
       up "$parent"
     done
@@ -775,11 +840,14 @@ cmd_switch() {
       added=$((added + 1))
     elif [ ! -e "$top/$path" ] && [ ! -L "$top/$path" ] && left_out "$path"; then
       # A sparse checkout left the file out: nothing is on disk for the switch to replace.
-      :
+      printf 'absent\n' >> "$scratch/kinds"
     elif ! is_git_output "$old_mode" "$old_blob" "$path"; then
       printf 'LOCAL_BYTES=%s\n' "$(one_line "$path")"
       stopped=yes
+    else
+      printf 'compared\n' >> "$scratch/kinds"
     fi
+    [ "$new_mode" != 000000 ] || printf '%s\0' "$path" >> "$scratch/deleted"
   done < "$scratch/differs"
   if [ "$added" -gt 0 ]; then
     # Untracked and ignored files at or below a path the switch adds.
@@ -798,12 +866,14 @@ cmd_switch() {
   [ "$now" = "$target_sha" ] \
     || die 3 "the branch $target moved while its paths were checked; nothing switched. Run this again"
   if ! git -C "$top" switch --quiet --no-overwrite-ignore --detach "$target_sha" >&2; then
-    # Git refuses before it writes. A switch that failed later can have changed the index
-    # and the files while the branch stayed, so "nothing switched" is said only when seen.
+    # Git refuses before it writes. A switch that failed later, as when a filter that must
+    # run fails, can have written some paths while the branch stayed, and status hides a
+    # new file and a file marked assume-unchanged: "nothing switched" is said only when
+    # the index and every path that differs are found as they were.
     st="$(git -C "$top" status --porcelain --untracked-files=no)" \
       || die 5 "git switch failed, and git status after it; look at $top"
-    { [ "$(branch_of "$top")" = "$from" ] && [ "$(git -C "$top" rev-parse HEAD)" = "$head" ] && [ -z "$st" ]; } \
-      || die 5 "git switch failed after it had changed the main folder; look at $top"
+    { [ "$(branch_of "$top")" = "$from" ] && [ "$(git -C "$top" rev-parse HEAD)" = "$head" ] && [ -z "$st" ] &&
+      as_before; } || die 5 "git switch failed after it had changed the main folder; look at $top"
     die 3 "git refused the switch to $target; nothing switched"
   fi
   now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$target^{commit}")" || now=""
@@ -814,6 +884,28 @@ cmd_switch() {
   now="$(git -C "$top" rev-parse HEAD)" || die 5 "cannot read the commit switched to; look at $top"
   [ "$now" = "$target_sha" ] \
     || die 5 "the branch $target moved in the moment it was checked out: the files are those of $target_sha, and the branch is at $now; look at $top"
+  # Git warns and goes on when it cannot delete a file, as on Windows while a program
+  # holds it open. What dev deletes is gone, or dev tracks it or a path below it now.
+  magic=":(top,literal)"
+  [ "$(git -C "$top" config --type=bool --get core.ignorecase || true)" != true ] || magic=":(top,literal,icase)"
+  while IFS= read -r -d '' path; do
+    # Behind a link of dev's that took a folder's place, the path is not the file that
+    # was deleted: git writes such a link only once the folder is gone.
+    behind=""
+    up "$path"
+    while [ "$parent" != . ]; do
+      if [ -L "$top/$parent" ] && is_entry "$parent"; then behind=yes; break; fi
+      up "$parent"
+    done
+    [ -z "$behind" ] || continue
+    { [ -e "$top/$path" ] || [ -L "$top/$path" ]; } || continue
+    tracked="$(git -C "$top" ls-files -- "$magic$path")" || die 5 "cannot list the files of $target; look at $top"
+    [ -z "$tracked" ] || continue
+    printf 'NOT_DELETED=%s\n' "$(one_line "$path")"
+    left=yes
+  done < "$scratch/deleted"
+  [ -z "$left" ] \
+    || die 5 "the main folder is on $target, but git could not delete these files, which $target does not track; look at $top"
   printf 'SWITCHED=%s\nFROM=%s\nHEAD_SHA=%s\n' "$target" "$from" "$now"
 }
 

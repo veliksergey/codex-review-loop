@@ -12,13 +12,17 @@ to date when a part ends, and delete it when the feature is released.
 - **Release:** the branch reaches `main` in one merge that raises the version to 0.9.0
   and adds the changelog entry (`AGENTS.md`, "Branches"). Until then the commits here
   carry no version and no changelog entry.
+- **Pull request:** the draft pull request #1, from `parallel-tasks` to `main`, makes
+  the workflow run on Linux, macOS, and Windows for each push to the branch. It is not
+  to be merged before phase 3.
 - **For users nothing has changed:** no skill calls the new script, and the plugin
   still loads two skills and one agent.
 - **The plan's phase 0** is done; its results are in section 7 of the plan.
 - **The plan's phase 1** is built in four parts, each with its own acceptance criteria,
   tests, checks, and review:
   1. The foundation of `worktree.sh`: `preflight`, `create`, `copy-local`, `hash`,
-     `switch`, and the workflow's pin of bash. **In review.**
+     `switch`, and the workflow's pin of bash. **Reviewed.** The workflow has yet to
+     run on the fixes of its review.
   2. `commit`, `rebase`, `resolve-continue`, and `copied-files.sh`. Not started.
   3. `merge`, with its lock, its journal, and its recovery. Not started.
   4. `retire` and `purge`. Not started.
@@ -100,12 +104,25 @@ error.
   - It holds the merge lock, the folder `codex-review-loop-merge-lock` in the
     repository's git folder, and waits 180 seconds for it; `WORKTREE_LOCK_WAIT` sets
     another number of seconds, which the tests use.
+  - It refuses `dev` while another worktree uses it: checked out there, in a rebase
+    or a bisect there, or in the list of branches that a rebase there will update.
+    These are the branches that git itself counts as in use by a worktree.
+  - It refuses a main folder with a sparse checkout: a switch applies the sparse
+    rules to every path, beyond the paths it checks. The user switches such a folder
+    by hand.
   - For every path that differs between the branch checked out and `dev` it compares
     the file on disk with what git writes out, and looks at each folder above the
     path. It stops, and names the path, for `LOCAL_BYTES`, `IN_THE_WAY`,
     `THROUGH_LINK`, `MOUNT_POINT`, `SUBMODULE`, and `LINE_BREAK`.
   - It gives git the commit whose paths it checked, by its id, and puts `HEAD` on `dev`
     afterwards, while `dev` still names that commit.
+  - When `git switch` fails, it says that nothing switched (exit 3) only when the
+    branch, `HEAD`, the index, and every path that differs are as its checks found
+    them; otherwise it exits 5. Git can write some paths before it stops, as when a
+    filter that must run fails.
+  - When `git switch` succeeds but leaves a file that `dev` deletes, as git does on
+    Windows while a program holds the file open, it prints `NOT_DELETED` for each such
+    path and exits 5, with the main folder on `dev`.
 - **`hash <file>...`** prints `HASH=<hash> <file>` for the bytes on disk, or
   `HASH=missing <file>`. It refuses a name with a line break, and anything that is not
   a plain file.
@@ -118,45 +135,46 @@ error.
 
 ### What is checked, and what is not
 
-- `bash tests/run-all.sh` passes on Windows and under Linux, and both
-  `claude plugin validate --strict` commands exit 0. Each system skips the cases it
-  cannot build, and names them.
-- **Not checked: bash 3.2 and macOS.** Nothing of this branch has run there, so
-  criterion 8 is open. The workflow runs for a pull request and for a push to `main`,
-  not for a push to this branch. Release 0.8.0 failed on exactly this: a script that
-  passed on Linux and Windows did not run under bash 3.2.
+- **The workflow** ran on the draft pull request. For df772f7, `tests/run-all.sh`
+  passes on Linux, on Windows, and on macOS under the system's bash 3.2.57, which the
+  job's step "Tools on this system" names, so criterion 8 holds. The first run, for
+  a7a8b9c, failed one case on macOS: the `readlink` of macOS adds no line break after
+  a link's target that ends in one. df772f7 reads the target with `readlink -n`.
+- **The fixes of the review** pass `tests/run-all.sh` on Windows, and both
+  `claude plugin validate --strict` commands exit 0. The workflow has not run on them
+  yet. Each system skips the cases it cannot build, and names them.
 - **Not checked anywhere:** how `switch` and `copy-local` read mount points on macOS,
   which is written from what `mount` prints there and has never run. On Windows a
   folder with a volume mounted on it is not told from a plain folder, which the plan
   calls unverified too. The patterns for a slug no longer use a range of letters; no
-  bash that was used could tell that pattern from the one before it.
-- **The review:** the review loop ran on part 1 for several rounds. Every finding so
-  far is fixed, and where a test is possible, a case of the test file fails without
-  the fix. **The fixes made after the last round have not been reviewed.** The part
-  was committed before its review ended, so that the work could go on from another
-  computer.
+  bash that was used could tell that pattern from the one before it. A file that git
+  cannot delete, as on Windows while a program holds it open, is shown in the tests by
+  a stand-in git, not by a program that holds a file open.
+- **The review:** the review loop ran on the branch against `main` on 2026-12-01 until
+  a round found nothing to fix, so the fixes made after the earlier rounds are now
+  reviewed too. What it found was all in `switch`: a `dev` that another worktree uses
+  in a rebase or a bisect; what a `git switch` that failed had written already; a file
+  that a switch reported as done had not deleted; such a file reported by mistake
+  behind a link of `dev`'s; and the rules of a sparse checkout. Each fix has a case of
+  the test file that fails without it. The link case shows that only with real links,
+  as on Linux and macOS, and the case of `rebase --update-refs` is skipped on a git
+  older than 2.38. No finding was rejected.
 
 ## What comes next, in this order
 
-1. **Get a run of the workflow for this branch.** Push `parallel-tasks` and open a
-   pull request against `main`, without merging it. The workflow then runs the tests
-   on Linux, macOS, and Windows. Fix what fails, above all under bash 3.2.
-2. **Finish the review of part 1.** The work is committed now, so the review is of the
-   branch against `main`: `/codex-review-loop:codex-loop --base main`. Write the task
-   file first, as the loop asks: its request is the sentence on phase 1 from the
-   plan's section 7 together with the maintainer's approval quoted above, and its
-   criteria are the eleven above. Go on until a round finds nothing to fix. Then
-   bring this file up to date.
-3. **Part 2:** `commit`, `rebase`, `resolve-continue`, and `copied-files.sh`, as the
+1. **Get a run of the workflow for the fixes of the review.** Push `parallel-tasks`;
+   the draft pull request runs the workflow on the three systems. Fix what fails,
+   above all under bash 3.2 and with the real links of Linux and macOS.
+2. **Part 2:** `commit`, `rebase`, `resolve-continue`, and `copied-files.sh`, as the
    plan's sections 4.6 and 4.7 describe them (rules 2, 3, 4, 6, 7, and 8; steps 3 and
    5), with the cases of section 8 under "The task's branch and the base", "Rebase",
    and "Commit, copied files, and locked tests" that name these commands. Show the
    maintainer the acceptance criteria before any code.
-4. **Part 3:** `merge`, as step 6 and step 7 of the plan's 4.7 describe it, with the
+3. **Part 3:** `merge`, as step 6 and step 7 of the plan's 4.7 describe it, with the
    cases of section 8 under "Merge".
-5. **Part 4:** `retire` and `purge`, as step 8 describes them, with the cases under
+4. **Part 4:** `retire` and `purge`, as step 8 describes them, with the cases under
    "Retire" and "Purge".
-6. **The plan's phase 2**, then **phase 3**, which ends with the merge to `main` as
+5. **The plan's phase 2**, then **phase 3**, which ends with the merge to `main` as
    release 0.9.0.
 
 ## Open items for later parts
@@ -168,14 +186,22 @@ error.
 - **Part 3:** the merge takes the same lock as `switch`, and the same look at the
   folders above a path, for links and mount points. What a command says about a lock
   that was left behind needs the journal of a merge; part 1 names no command to
-  remove a lock.
+  remove a lock. What the review of part 1 found in `switch` applies to the merge's
+  update of the main folder's files as well: a filter that must run and fails after
+  git wrote some paths, a file that git could not delete, and a sparse checkout.
+- **`switch` and sparse checkouts:** `switch` refuses a main folder with a sparse
+  checkout. To refuse only rules that changed and are not applied yet, it would need
+  `git sparse-checkout check-rules`, which came with git 2.41, over every entry of the
+  index.
 - **Phase 2:** `task new` passes `copy-local` the list file in the task's log folder,
   and the commit that the task's line records as the second argument of `create`. The
   plan's 4.2 says that two `task new` for one task do the same steps with the same
   result; for the copy that holds only because of the lock beside the list, which the
   plan does not name yet.
 - **The plan itself** does not yet name what part 1 added beyond it: the lock of
-  `copy-local`, the outputs listed above, `--keep`, and the detached switch.
+  `copy-local`, the outputs listed above, `--keep`, the detached switch, the refusal
+  of a `dev` that another worktree uses and of a sparse checkout, and what `switch`
+  checks after `git switch`.
 
 ## Open items outside this feature
 

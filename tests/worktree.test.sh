@@ -198,6 +198,26 @@ done
 exec "$real_git" "\$@"
 EOF
 chmod +x "$tmp/bin-devmoves-early/git" "$tmp/bin-devmoves-late/git" || abort "chmod move stand-ins"
+# A git whose switch goes well but leaves the file \$KEEP in place, as git does when it
+# cannot delete a file, on Windows while a program holds it open: it warns and goes on.
+mkdir -p "$tmp/bin-keepdeleted" || abort "stand-in folder"
+cat > "$tmp/bin-keepdeleted/git" <<EOF || abort "file-keeping stand-in"
+#!/usr/bin/env bash
+dir=. prev=""
+for a in "\$@"; do
+  [ "\$prev" = -C ] && dir="\$a"
+  prev="\$a"
+done
+for a in "\$@"; do
+  if [ "\$a" = switch ]; then
+    "$real_git" "\$@" || exit \$?
+    printf 'held open\n' > "\$dir/\$KEEP"
+    exit 0
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/bin-keepdeleted/git" || abort "chmod file-keeping stand-in"
 
 # new_repo <case>: sets $repo to a fresh repository $tmp/<case>/app with one commit on
 # main, and $logs to a folder beside it for a list file.
@@ -1053,6 +1073,25 @@ run_in "$repo" switch
 check "switch: a file that dev changes and that a sparse checkout left out does not stop it" \
   eval '[ "$rc" -eq 0 ] && on_branch "$repo" dev'
 
+# A sparse checkout whose rules changed and were not applied yet: a switch would apply
+# them to every path, and delete a file outside the paths that differ, with bytes that
+# git does not store. A main folder with a sparse checkout is refused.
+new_repo switchsparserules
+{ mkdir -p "$repo/keep" && printf 'keep/crlf.txt text eol=lf\n' > "$repo/.gitattributes" &&
+  printf 'one\ntwo\n' > "$repo/keep/crlf.txt" && git -C "$repo" add -A && git -C "$repo" commit -q -m "a text file in a folder"; } || abort "a text file"
+with_dev
+sparse="$(git -C "$repo" rev-parse --path-format=absolute --git-path info/sparse-checkout)"
+{ printf 'one\r\ntwo\r\n' > "$repo/keep/crlf.txt" && git -C "$repo" add keep/crlf.txt 2>/dev/null &&
+  git -C "$repo" config core.sparseCheckout true && mkdir -p "$(dirname "$sparse")" && printf '/*\n' > "$sparse" &&
+  git -C "$repo" read-tree -mu HEAD && printf '/*\n!/keep/\n' > "$sparse"; } || abort "a sparse checkout whose rules are not applied"
+if [ -z "$(git -C "$repo" status --porcelain)" ] && [ "$(od -c "$repo/keep/crlf.txt" | grep -c '\\r')" -gt 0 ]; then
+  run_in "$repo" switch
+  check "switch: a main folder with a sparse checkout is refused, and a file outside the paths that differ keeps its bytes" \
+    eval '[ "$rc" -eq 3 ] && said "sparse checkout" && on_branch "$repo" main && [ "$(od -c "$repo/keep/crlf.txt" | grep -c "\\\\r")" -gt 0 ]'
+else
+  skip "switch: a main folder with a sparse checkout: git shows the file as changed here"
+fi
+
 # Files git does not track where dev adds a path: at it, below it, and above it.
 new_repo switchway
 { printf 'cache/\ngen\n' >> "$repo/.gitignore" && git -C "$repo" commit -qam "more ignore rules" &&
@@ -1095,6 +1134,80 @@ check "switch: a git switch that refuses and changes nothing is a refusal" \
 run_with "$tmp/bin-halfswitch" "$repo" switch
 check "switch: a git switch that fails after it changed the files exits 5 and says so" \
   eval '[ "$rc" -eq 5 ] && said "changed the main folder" && ! said "nothing switched" && [ ! -e "$(lock_of "$repo")" ]'
+
+# A filter that must run and fails on a file dev adds, after git wrote another file that
+# dev adds, or made a folder for the file: git stops, and status shows neither.
+new_repo switchpartial
+{ printf 'new2.txt filter=boom\nnewdir/** filter=boom\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes &&
+  git -C "$repo" commit -q -m "attributes" && git -C "$repo" config filter.boom.clean cat &&
+  git -C "$repo" switch -q -c dev && echo one > "$repo/new1.txt" && echo two > "$repo/new2.txt" &&
+  git -C "$repo" add new1.txt new2.txt && git -C "$repo" commit -q -m "dev adds two files" &&
+  git -C "$repo" switch -q -c devdir main && mkdir -p "$repo/newdir" && echo three > "$repo/newdir/x.txt" &&
+  git -C "$repo" add newdir/x.txt && git -C "$repo" commit -q -m "a file in a new folder" && git -C "$repo" switch -q main &&
+  git -C "$repo" config filter.boom.smudge false && git -C "$repo" config filter.boom.required true; } || abort "a filter that fails on a file dev adds"
+{ [ ! -e "$repo/new1.txt" ] && [ ! -e "$repo/newdir" ] && [ -z "$(git -C "$repo" status --porcelain)" ]; } || abort "the files dev adds are there"
+run_in "$repo" switch
+check "switch: a git switch that fails after it wrote a file dev adds exits 5, not 3" \
+  eval '[ "$rc" -eq 5 ] && said "changed the main folder" && ! said "nothing switched" && on_branch "$repo" main && [ -f "$repo/new1.txt" ] && [ ! -e "$(lock_of "$repo")" ]'
+rm -f "$repo/new1.txt" && git -C "$repo" branch -f dev devdir || abort "dev adds a file in a new folder"
+run_in "$repo" switch
+check "switch: a git switch that fails after it made a folder for a file dev adds exits 5, not 3" \
+  eval '[ "$rc" -eq 5 ] && said "changed the main folder" && on_branch "$repo" main && [ -d "$repo/newdir" ] && [ ! -e "$(lock_of "$repo")" ]'
+# The same filter fails after git rewrote a file that dev changes and that is marked
+# assume-unchanged: status does not look at such a file, the comparison of bytes does.
+new_repo switchhidden
+{ printf 'zz.txt filter=boom\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes &&
+  git -C "$repo" commit -q -m "attributes" && git -C "$repo" config filter.boom.clean cat &&
+  git -C "$repo" switch -q -c dev && echo changed > "$repo/b.txt" && echo zz > "$repo/zz.txt" &&
+  git -C "$repo" add b.txt zz.txt && git -C "$repo" commit -q -m "dev changes b.txt and adds zz.txt" &&
+  git -C "$repo" switch -q main && git -C "$repo" config filter.boom.smudge false &&
+  git -C "$repo" config filter.boom.required true && git -C "$repo" update-index --assume-unchanged b.txt; } || abort "a flagged file and a failing filter"
+[ -z "$(git -C "$repo" status --porcelain)" ] || abort "the flagged file shows in git status"
+run_in "$repo" switch
+check "switch: a git switch that fails after it rewrote a file marked assume-unchanged exits 5, not 3" \
+  eval '[ "$rc" -eq 5 ] && said "changed the main folder" && on_branch "$repo" main && [ "$(cat "$repo/b.txt")" = changed ] && [ ! -e "$(lock_of "$repo")" ]'
+# The same filter fails after git deleted a file that dev deletes and that is marked
+# skip-worktree while it is on disk: only a file that was absent may be absent after.
+new_repo switchskipped
+{ printf 'zz.txt filter=boom\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes &&
+  git -C "$repo" commit -q -m "attributes" && git -C "$repo" config filter.boom.clean cat &&
+  git -C "$repo" switch -q -c dev && git -C "$repo" rm -q b.txt && echo zz > "$repo/zz.txt" &&
+  git -C "$repo" add zz.txt && git -C "$repo" commit -q -m "dev deletes b.txt and adds zz.txt" &&
+  git -C "$repo" switch -q main && git -C "$repo" config filter.boom.smudge false &&
+  git -C "$repo" config filter.boom.required true && git -C "$repo" update-index --skip-worktree b.txt; } || abort "a flagged file and a failing filter"
+{ [ -f "$repo/b.txt" ] && [ -z "$(git -C "$repo" status --porcelain)" ]; } || abort "the flagged file is not as it should be"
+run_in "$repo" switch
+check "switch: a git switch that fails after it deleted a file marked skip-worktree exits 5, not 3" \
+  eval '[ "$rc" -eq 5 ] && said "changed the main folder" && on_branch "$repo" main && [ ! -e "$repo/b.txt" ] && [ ! -e "$(lock_of "$repo")" ]'
+
+# Git warns and goes on when it cannot delete a file that dev deletes: the switch says
+# so, and the main folder is on dev. A file that dev renames in case only is switched.
+new_repo switchkept
+{ commit_file "$repo" gone.txt "held open" "a file dev deletes" && git -C "$repo" switch -q -c dev &&
+  git -C "$repo" rm -q gone.txt && git -C "$repo" commit -q -m "dev deletes it" && git -C "$repo" switch -q main; } || abort "a file dev deletes"
+KEEP=gone.txt run_with "$tmp/bin-keepdeleted" "$repo" switch
+check "switch: a file that git could not delete exits 5 and is named, with the main folder on dev" \
+  eval '[ "$rc" -eq 5 ] && has_line NOT_DELETED=gone.txt && on_branch "$repo" dev && [ -f "$repo/gone.txt" ] && [ ! -e "$(lock_of "$repo")" ]'
+new_repo switchcase
+{ commit_file "$repo" Case.txt same "a file in capitals" && git -C "$repo" switch -q -c dev &&
+  git -C "$repo" mv Case.txt case.txt && git -C "$repo" commit -q -m "dev renames it in case only" &&
+  git -C "$repo" switch -q main; } || abort "a rename in case only"
+run_in "$repo" switch
+check "switch: a file that dev renames in case only is switched" \
+  eval '[ "$rc" -eq 0 ] && on_branch "$repo" dev && [ "$(git -C "$repo" ls-files -- case.txt)" = case.txt ]'
+# A folder that dev makes a link to a folder that holds a file of the same name: the
+# deleted file's path leads through the new link, and is not a file left behind. Where
+# git writes no links, the link is a plain file, and the case passes as a control.
+new_repo switchtolink
+{ mkdir -p "$repo/shared" "$repo/dir" && echo shared > "$repo/shared/file" && echo own > "$repo/dir/file" &&
+  git -C "$repo" add -A && git -C "$repo" commit -q -m "two folders" && git -C "$repo" switch -q -c dev &&
+  git -C "$repo" rm -q -r dir && blob="$(printf 'shared' | git -C "$repo" hash-object -w --stdin)" &&
+  git -C "$repo" update-index --add --cacheinfo "120000,$blob,dir" && git -C "$repo" commit -q -m "dir is a link now" &&
+  git -C "$repo" checkout -q -- dir && git -C "$repo" switch -q main; } || abort "a folder that dev makes a link"
+{ [ -f "$repo/dir/file" ] && [ -z "$(git -C "$repo" status --porcelain)" ]; } || abort "the folder is not back"
+run_in "$repo" switch
+check "switch: a folder that dev makes a link to a folder with a file of the same name is switched" \
+  eval '[ "$rc" -eq 0 ] && on_branch "$repo" dev && ! has_line NOT_DELETED=dir/file'
 
 # A folder above a path the switch writes that leads out of the main folder: a link to
 # a folder elsewhere that holds the same files, which git for Windows reads through, and
@@ -1191,6 +1304,64 @@ git -C "$repo" worktree add -q "$tmp/switchelsewhere/on-dev" dev || abort "dev i
 run_in "$repo" switch
 check "switch: dev checked out in another worktree stops it" \
   eval '[ "$rc" -eq 3 ] && said "another worktree" && on_branch "$repo" main && [ ! -e "$(lock_of "$repo")" ]'
+
+# dev in use by another worktree whose HEAD is detached: by a rebase of dev that stopped
+# at a conflict, with either backend; by a bisect that started from dev; and by a rebase
+# that will update dev. A rebase of another branch leaves dev free.
+for backend in merge apply; do
+  new_repo "switchrebase$backend"
+  with_dev
+  wt="$tmp/switchrebase$backend/on-dev"
+  { git -C "$repo" switch -q -c other && commit_file "$repo" src/a.txt three "other edit" &&
+    git -C "$repo" switch -q main && git -C "$repo" worktree add -q "$wt" dev; } || abort "a worktree on dev"
+  git -C "$wt" rebase "--$backend" other > /dev/null 2>&1
+  if [ ! -d "$(git -C "$wt" rev-parse --path-format=absolute --git-path "rebase-$backend")" ]; then
+    [ "$backend" = apply ] || abort "the rebase in the other worktree did not stop"
+    skip "switch: dev in a rebase that stopped in another worktree (apply backend): this git did not stop there"
+    continue
+  fi
+  run_in "$repo" switch
+  check "switch: dev in a rebase that stopped in another worktree ($backend backend) stops it" \
+    eval '[ "$rc" -eq 3 ] && said "in a rebase or a bisect" && on_branch "$repo" main && [ ! -e "$(lock_of "$repo")" ]'
+done
+new_repo switchbisect
+with_dev
+wt="$tmp/switchbisect/on-dev"
+{ git -C "$repo" worktree add -q "$wt" dev && commit_file "$wt" more.txt one "more work" &&
+  commit_file "$wt" more.txt two "still more work" && git -C "$wt" bisect start dev main > /dev/null 2>&1; } || abort "a bisect from dev"
+! git -C "$wt" symbolic-ref -q HEAD > /dev/null || abort "the bisect left HEAD on a branch"
+run_in "$repo" switch
+check "switch: a bisect in another worktree that started from dev stops it" \
+  eval '[ "$rc" -eq 3 ] && said "in a rebase or a bisect" && on_branch "$repo" main && [ ! -e "$(lock_of "$repo")" ]'
+# rebase --update-refs came with git 2.38, and switch needs 2.36 or newer. The help
+# names it --update-refs or --[no-]update-refs.
+case "$(git rebase -h 2>&1)" in
+  *update-refs*)
+    new_repo switchupdaterefs
+    with_dev
+    wt="$tmp/switchupdaterefs/stack"
+    { git -C "$repo" switch -q -c other && commit_file "$repo" src/a.txt three "other edit" &&
+      git -C "$repo" switch -q main && git -C "$repo" worktree add -q -b stack "$wt" dev &&
+      commit_file "$wt" stack.txt stack "work stacked on dev"; } || abort "a branch stacked on dev"
+    git -C "$wt" rebase --update-refs other > /dev/null 2>&1
+    grep -qxF refs/heads/dev "$(git -C "$wt" rev-parse --path-format=absolute --git-path rebase-merge/update-refs)" 2>/dev/null ||
+      abort "the rebase of the stacked branch did not stop with dev to update"
+    run_in "$repo" switch
+    check "switch: a rebase in another worktree that will update dev stops it" \
+      eval '[ "$rc" -eq 3 ] && said "in a rebase or a bisect" && on_branch "$repo" main && [ ! -e "$(lock_of "$repo")" ]'
+    ;;
+  *) skip "switch: a rebase in another worktree that will update dev: this git has no rebase --update-refs" ;;
+esac
+new_repo switchrebaseother
+with_dev
+wt="$tmp/switchrebaseother/on-side"
+{ git -C "$repo" switch -q -c other && commit_file "$repo" b.txt other "other edit" &&
+  git -C "$repo" switch -q -c side main && commit_file "$repo" b.txt side "side edit" &&
+  git -C "$repo" switch -q main && git -C "$repo" worktree add -q "$wt" side; } || abort "a worktree on another branch"
+git -C "$wt" rebase other > /dev/null 2>&1
+[ -d "$(git -C "$wt" rev-parse --path-format=absolute --git-path rebase-merge)" ] || abort "the rebase of the other branch did not stop"
+run_in "$repo" switch
+check "switch: a rebase of another branch in another worktree does not stop it" eval '[ "$rc" -eq 0 ] && on_branch "$repo" dev'
 
 # A folder whose name starts with a hyphen, among the paths dev adds.
 new_repo switchhyphen
