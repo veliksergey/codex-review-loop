@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Git steps for a task that runs in a folder of its own beside the main folder. Each
 # command prints KEY=value lines on stdout and explanations on stderr.
-# Exit codes: 0 done, 2 usage error, 3 refused (nothing changed), 5 git error or other
-# unexpected failure (state may need a look).
+# Exit codes: 0 done, 2 usage error, 3 refused (nothing changed), 4 a rebase stopped at a
+# conflict and stays as git left it, 5 git error or other unexpected failure (state may
+# need a look).
 set -euo pipefail
 
 usage() {
@@ -12,7 +13,11 @@ usage: worktree.sh preflight
        worktree.sh copy-local <task-folder> <list-file> [--keep <path>]...
        worktree.sh switch
        worktree.sh hash <file>...
-hash runs inside the task folder; the others in the main folder.
+       worktree.sh commit <message-file> <expected-tip> <accepted-base> <approved-tree> <copied-list>
+       worktree.sh rebase <base-branch> <expected-tip> <accepted-base>
+       worktree.sh resolve-continue <onto-commit>
+hash, commit, rebase, and resolve-continue run inside the task folder; the others in the
+main folder.
 EOF
   intended=yes
   exit 2
@@ -29,6 +34,9 @@ die() {
 # Git for Windows fails on paths over 260 characters unless core.longpaths is on, even
 # when it only checks whether a revision range is a file name. Other platforms ignore it.
 git() { command git -c core.longpaths=true "$@"; }
+# The pathspecs below give their magic, such as literal and icase, themselves. A caller's
+# environment that sets a global kind would make git read the magic as part of a name.
+unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
 
 # One temporary folder per run, and the lock that this run holds, if any: both go on
 # every exit. A failure that set -e stops on exits with that command's own code, which
@@ -98,10 +106,13 @@ in_use_by() {
   { [ -e "$1/BISECT_LOG" ] && names_branch "$1/BISECT_START" "$2"; } && return 0
   [ -f "$1/rebase-merge/update-refs" ] && grep -qxF -- "refs/heads/$2" "$1/rebase-merge/update-refs"
 }
-# A line break as a variable, so that no expansion below depends on how a version of
-# bash reads an escape inside "${...}".
+# A line break and a tab as variables, so that no expansion below depends on how a
+# version of bash reads an escape inside "${...}".
 nl='
 '
+tab="$(printf '\t')"
+# The lines that stop_at printed, each between line breaks.
+said="$nl"
 # A name on one line: a line break in it is shown as \n.
 one_line() {
   local name="$1" backslash='\'
@@ -176,7 +187,8 @@ list_worktrees() {
 
 # Sets $task_top to the top of folder $1, which must be a task's own folder: a linked
 # worktree of $top that git registers at that place, beside the main folder, named
-# after it, and on the branch of that name.
+# after it, and on the branch of that name, which goes to $task_branch. With "rebasing"
+# as $2 the branch is left to the caller: a rebase in progress detaches HEAD.
 require_task_folder() {
   local name prefix folder registered=""
   [ -d "$1" ] || die 3 "no such folder: $1"
@@ -189,8 +201,11 @@ require_task_folder() {
   { [ "${name:0:${#prefix}}" = "$prefix" ] && [ "${#name}" -gt "${#prefix}" ] &&
     [ "$(dirname "$task_top")" -ef "$(dirname "$top")" ]; } \
     || die 3 "not a task's folder beside the main folder: $task_top"
-  [ "$(branch_of "$task_top")" = "task/${name:${#prefix}}" ] \
-    || die 3 "the folder $task_top is not on its branch task/${name:${#prefix}}"
+  task_branch="task/${name:${#prefix}}"
+  if [ "${2:-}" != rebasing ]; then
+    [ "$(branch_of "$task_top")" = "$task_branch" ] \
+      || die 3 "the folder $task_top is not on its branch $task_branch"
+  fi
   # A copy of a task's folder keeps the file that names the worktree, and so passes for
   # it by everything above. Git registers the worktree at one place only.
   list_worktrees
@@ -198,6 +213,109 @@ require_task_folder() {
     if [ -d "$folder" ] && [ "$folder" -ef "$task_top" ]; then registered=yes; fi
   done
   [ -n "$registered" ] || die 3 "git registers no worktree of this repository at $task_top"
+}
+
+# Sets $top to the main folder and $task_top and $task_branch to the task folder this
+# runs in, which must be a task's own (rule 1), without a sparse checkout, whose rules
+# git applies beyond the paths that the commands below check. $1 is passed on to
+# require_task_folder.
+require_task_here() {
+  local here record main=""
+  here="$(git rev-parse --show-toplevel 2>/dev/null)" || die 3 "not inside a git repository"
+  [ "$(git_dir "$here")" != "$(common_dir "$here")" ] \
+    || die 3 "this is the repository's main folder; run this inside the task's folder"
+  new_scratch
+  git -C "$here" worktree list --porcelain -z > "$scratch/worktree-list" \
+    || die 5 "cannot list the repository's worktrees; nothing changed"
+  # Git lists the main folder first.
+  IFS= read -r -d '' record < "$scratch/worktree-list" || record=""
+  case "$record" in
+    "worktree "*) main="${record#worktree }" ;;
+  esac
+  [ -n "$main" ] || die 5 "cannot find the repository's main folder; nothing changed"
+  # The x keeps a line break at the end of the path, which $(...) would cut off.
+  top="$(git -C "$main" rev-parse --show-toplevel 2>/dev/null && printf x)" \
+    || die 3 "the repository's main folder holds no files to work in, as in a bare repository: $(one_line "$main")"
+  top="${top%x}"
+  top="${top%$nl}"
+  case "$top" in
+    *"$nl"*) die 3 "the main folder's path holds a line break, which the task's records cannot hold: $(one_line "$top")" ;;
+  esac
+  [ "$(git_dir "$top")" = "$(common_dir "$top")" ] || die 3 "cannot find the repository's main folder; nothing changed"
+  require_task_folder "$here" "${1:-}"
+  [ "$(git -C "$task_top" config --type=bool --get core.sparseCheckout || true)" != true ] \
+    || die 3 "the task folder has a sparse checkout, whose rules git applies beyond the paths this command checks; nothing changed"
+}
+
+# no_operation [rebase]: refuses while git has an operation in progress in the task
+# folder, a rebase among them unless "rebase" is given: a commit would take that
+# operation's state, and a rebase would not start.
+no_operation() {
+  local path
+  git -C "$task_top" rev-parse --path-format=absolute --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD \
+    --git-path REVERT_HEAD --git-path sequencer --git-path BISECT_LOG --git-path rebase-merge \
+    --git-path rebase-apply > "$scratch/operations" || die 5 "cannot read the task folder's git state; nothing changed"
+  while IFS= read -r path; do
+    case "${1:-}/${path##*/}" in
+      rebase/rebase-merge | rebase/rebase-apply) continue ;;
+    esac
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      die 3 "git has an operation in progress in $task_top (${path##*/}); end it first; nothing changed"
+    fi
+  done < "$scratch/operations"
+}
+
+# check_id <what> <value>: <value> must be an object id, whole or abbreviated.
+check_id() {
+  case "$2" in
+    '' | *[!0123456789abcdef]*) die 2 "$1 must be an object id: '$2'" ;;
+  esac
+}
+
+# Sets $tip to the commit of the task's branch, which must be the commit <expected>
+# (rule 2): a commit that anyone else made there, or one that is gone, stops the task.
+require_tip() {
+  local want
+  want="$(git -C "$task_top" rev-parse --verify --quiet "$1^{commit}")" || die 3 "no such commit: $1"
+  tip="$(git -C "$task_top" rev-parse --verify --quiet "refs/heads/$task_branch^{commit}")" \
+    || die 3 "the branch $task_branch has no commit"
+  if [ "$tip" != "$want" ]; then
+    printf 'TIP=%s\n' "$tip"
+    die 3 "the branch $task_branch is at $tip, not at the commit given, $want: a commit that the task did not record is there, or one it recorded is gone; nothing changed"
+  fi
+}
+
+# Sets $accepted_sha to the commit <accepted>, the base the task sits on, which the
+# branch's tip must hold.
+require_accepted() {
+  accepted_sha="$(git -C "$task_top" rev-parse --verify --quiet "$1^{commit}")" || die 3 "no such commit: $1"
+  git -C "$task_top" merge-base --is-ancestor "$accepted_sha" "$tip" \
+    || die 3 "the accepted base $accepted_sha is not part of the branch $task_branch; nothing changed"
+}
+
+# Sets $magic to the pathspec magic for a path as it is, and $glob_magic for a pattern:
+# by the letters' case too, where git records that the file system of $wt ignores case.
+set_magic() {
+  magic=":(top,literal)"
+  glob_magic=":(top,glob)"
+  if [ "$(git -C "$wt" config --type=bool --get core.ignorecase || true)" = true ]; then
+    magic=":(top,literal,icase)"
+    glob_magic=":(top,glob,icase)"
+  fi
+}
+
+# glob_escape <path>: the path as a pattern of git's glob magic that matches it alone.
+glob_escape() {
+  local rest="$1" out="" c
+  while [ -n "$rest" ]; do
+    c="${rest:0:1}"
+    rest="${rest:1}"
+    case "$c" in
+      '*' | '?' | '[' | '\') out="$out\\$c" ;;
+      *) out="$out$c" ;;
+    esac
+  done
+  printf '%s' "$out"
 }
 
 # --- locks -----------------------------------------------------------------------------
@@ -280,27 +398,29 @@ take_lock() {
 }
 
 # --- what git writes out ---------------------------------------------------------------
-# is_git_output <mode> <blob> <path>: true when the file at <path> in $top is, by type,
+# The helpers below look at the worktree $wt: the main folder for switch, the task folder
+# for the task's commands. $unchanged says what a failure of git among them leaves.
+# is_git_output <mode> <blob> <path>: true when the file at <path> in $wt is, by type,
 # mode, and bytes, what git writes out here for that blob. Git's status cannot tell: it
 # compares a file as it would store it. A link is compared by where it points.
 is_git_output() {
-  local mode="$1" blob="$2" file="$top/$3" link_text blob_text
+  local mode="$1" blob="$2" file="$wt/$3" link_text blob_text
   case "$mode" in
     120000)
       if [ "$core_symlinks" = false ]; then
         # Git writes a link out as a plain file that holds the link's text.
         { [ -f "$file" ] && [ ! -L "$file" ]; } || return 1
-        git -C "$top" cat-file blob "$blob" > "$scratch/expected" \
-          || die 5 "git could not write out its version of $(one_line "$3"); nothing switched"
+        git -C "$wt" cat-file blob "$blob" > "$scratch/expected" \
+          || die 5 "git could not write out its version of $(one_line "$3"); $unchanged"
         same_bytes "$scratch/expected" "$file"
       else
         [ -L "$file" ] || return 1
         # -n: no line break of readlink's own, which macOS's leaves out after a target
         # that ends in one. The x keeps a line break at the end, which $(...) would cut.
         link_text="$(readlink -n "$file" && printf x)" \
-          || die 5 "cannot read the link $(one_line "$3"); nothing switched"
-        blob_text="$(git -C "$top" cat-file blob "$blob" && printf x)" \
-          || die 5 "git could not write out its version of $(one_line "$3"); nothing switched"
+          || die 5 "cannot read the link $(one_line "$3"); $unchanged"
+        blob_text="$(git -C "$wt" cat-file blob "$blob" && printf x)" \
+          || die 5 "git could not write out its version of $(one_line "$3"); $unchanged"
         [ "${link_text%x}" = "${blob_text%x}" ]
       fi
       ;;
@@ -311,11 +431,33 @@ is_git_output() {
       fi
       # A filter that fails gives no bytes to compare with: that is an error of git, not
       # a file that differs.
-      git -C "$top" cat-file --filters --path="$3" "$blob" > "$scratch/expected" \
-        || die 5 "git could not write out its version of $(one_line "$3"); nothing switched"
+      git -C "$wt" cat-file --filters --path="$3" "$blob" > "$scratch/expected" \
+        || die 5 "git could not write out its version of $(one_line "$3"); $unchanged"
       same_bytes "$scratch/expected" "$file"
       ;;
     *) return 1 ;;
+  esac
+}
+
+# stored_differs <mode> <blob> <path>: true when the file at <path> in $wt, as git would
+# store it, is not that blob with that mode: an edit, as one that a flag hides from git.
+# Bytes that git maps to that blob, as a line-ending setting can, are no edit.
+stored_differs() {
+  local mode="$1" blob="$2" file="$wt/$3" stored
+  case "$mode" in
+    # Git stores a link as its text, and writes that text out unchanged.
+    120000) ! is_git_output "$mode" "$blob" "$3" ;;
+    100644 | 100755)
+      { [ -f "$file" ] && [ ! -L "$file" ]; } || return 0
+      if [ "$core_filemode" != false ]; then
+        if [ "$mode" = 100755 ]; then [ -x "$file" ] || return 0; else [ ! -x "$file" ] || return 0; fi
+      fi
+      stored="$(git -C "$wt" hash-object --path="$3" -- "$3")" \
+        || die 5 "git could not read $(one_line "$3") as it would store it; $unchanged"
+      [ "$stored" != "$blob" ]
+      ;;
+    # A submodule's checkout is a repository of its own, which is not compared here.
+    *) return 0 ;;
   esac
 }
 
@@ -331,24 +473,133 @@ same_bytes() {
   die 5 "cannot compare $(one_line "$2") with what it should hold; nothing changed"
 }
 
-# True when the index marks <path> in $top as skip-worktree, the mark of a file that a
+# True when the index marks <path> in $wt as skip-worktree, the mark of a file that a
 # sparse checkout leaves out. Git tags such an entry S, or s with assume-unchanged too.
 left_out() {
   local tag
-  tag="$(git --literal-pathspecs -C "$top" ls-files -t -- "$1")" || return 1
+  tag="$(git --literal-pathspecs -C "$wt" ls-files -t -- "$1")" || return 1
   case "$tag" in
     [Ss]" "*) return 0 ;;
   esac
   return 1
 }
 
-# is_entry <path>: true when the index of $top holds <path> itself, a file or a link,
+# is_entry <path>: true when the index of $wt holds <path> itself, a file or a link,
 # and not only files below it.
 is_entry() {
   local first=""
-  git --literal-pathspecs -C "$top" ls-files -z -- "$1" > "$scratch/entry" || return 1
+  git --literal-pathspecs -C "$wt" ls-files -z -- "$1" > "$scratch/entry" || return 1
   IFS= read -r -d '' first < "$scratch/entry" || true
   [ "$first" = "$1" ]
+}
+
+# stop_at <key> <path>: prints <key>=<path> unless that line was printed already, and
+# sets $stopped: two checks can find one path.
+stop_at() {
+  local line
+  line="$1=$(one_line "$2")"
+  case "$said" in
+    *"$nl$line$nl"*) ;;
+    *)
+      printf '%s\n' "$line"
+      said="$said$line$nl"
+      ;;
+  esac
+  stopped=yes
+}
+
+# check_above <path>: looks at each folder above <path> in $wt, since git writes into
+# them, whatever they are. For each one that stops the command it prints LINE_BREAK,
+# THROUGH_LINK, IN_THE_WAY, MOUNT_POINT, or OTHER_REPOSITORY and sets $stopped. A folder
+# that is not there yet goes to $scratch/absent. The folders already looked at are in
+# $seen.
+check_above() {
+  local there
+  up "$1"
+  while [ "$parent" != . ]; do
+    case "$seen" in
+      *"//$parent//"*) break ;;
+    esac
+    seen="$seen$parent//"
+    there="$wt/$parent"
+    # The list of mount points holds one path on each line, so it cannot say whether a
+    # folder with a line break in its name is one.
+    case "$parent" in
+      *"$nl"*) stop_at LINE_BREAK "$parent" ;;
+    esac
+    if [ -L "$there" ]; then
+      # A link that the index holds is git's own, and git replaces it.
+      is_entry "$parent" || stop_at THROUGH_LINK "$parent"
+    elif [ -e "$there" ] && [ ! -d "$there" ]; then
+      # A file where git needs a folder.
+      is_entry "$parent" || stop_at IN_THE_WAY "$parent"
+    elif [ -s "$scratch/mounts" ] && [ -d "$there" ] &&
+      grep -qxF -- "$(physical "$there")" "$scratch/mounts"; then
+      stop_at MOUNT_POINT "$parent"
+    elif [ -d "$there" ] && { [ -e "$there/.git" ] || [ -L "$there/.git" ]; }; then
+      # Another repository, a submodule's checkout among them: git lists no file inside
+      # it, so nothing there can be checked, and it would write into it all the same.
+      stop_at OTHER_REPOSITORY "$parent"
+    elif [ ! -e "$there" ]; then
+      # A folder that is not there yet: one that git makes, also when it fails later.
+      printf '%s\0' "$parent" >> "$scratch/absent"
+    fi
+    up "$parent"
+  done
+}
+
+# list_untracked <specs> <out>: lists to <out> the files that git does not track, ignored
+# or not, at the NUL-separated pathspecs of <specs>. Git passes over a folder it may
+# enter and not list with a warning and exit 0, and a listing that is not whole is no
+# answer: that warning stops the command. Git's messages are asked for in English.
+list_untracked() {
+  if ! LC_ALL=C xargs -0 git -c core.longpaths=true -C "$wt" ls-files -z --others -- \
+    < "$1" > "$2" 2> "$scratch/listing-said"; then
+    cat -- "$scratch/listing-said" >&2
+    die 5 "cannot list the files git does not track; $unchanged"
+  fi
+  [ ! -s "$scratch/listing-said" ] || cat -- "$scratch/listing-said" >&2
+  if LC_ALL=C grep -q '^warning: could not open directory ' "$scratch/listing-said"; then
+    die 3 "git could not list every file where this writes: it passed over a folder it could not open (see above); $unchanged"
+  fi
+}
+
+# untracked_at <file of paths>: prints IN_THE_WAY for each file that git does not track,
+# ignored or not, at or below a path of the NUL-separated list, and sets $stopped. Each
+# path is given with $magic, so that where the file system ignores case a file is found
+# by any case of its letters, as git would find it when it writes there.
+untracked_at() {
+  local path
+  [ -s "$1" ] || return 0
+  : > "$scratch/specs"
+  while IFS= read -r -d '' path; do
+    printf '%s%s\0' "$magic" "$path" >> "$scratch/specs"
+  done < "$1"
+  list_untracked "$scratch/specs" "$scratch/taken"
+  while IFS= read -r -d '' path; do
+    stop_at IN_THE_WAY "$path"
+  done < "$scratch/taken"
+}
+
+# untracked_aside <file of paths>: prints IN_THE_WAY for each file that git does not
+# track, ignored or not, named as a path of the NUL-separated list, then "~", then
+# anything, or inside a folder so named, which git deletes to write the file there.
+# Where a conflict makes git move a file aside, it writes it as <path>~<label>, and a
+# rebase labels the sides otherwise than merge-tree does: "HEAD", or the commit's short
+# id and subject, with a number after it when that name is taken.
+untracked_aside() {
+  local path escaped
+  [ -s "$1" ] || return 0
+  : > "$scratch/aside-specs"
+  while IFS= read -r -d '' path; do
+    escaped="$(glob_escape "$path")"
+    # In git's glob magic * stops at a slash, and **, after one, takes the rest.
+    printf '%s%s~*\0%s%s~*/**\0' "$glob_magic" "$escaped" "$glob_magic" "$escaped" >> "$scratch/aside-specs"
+  done < "$1"
+  list_untracked "$scratch/aside-specs" "$scratch/taken"
+  while IFS= read -r -d '' path; do
+    stop_at IN_THE_WAY "$path"
+  done < "$scratch/taken"
 }
 
 # find_mounts <folder> <file>: writes the mount points below <folder> to <file>, a
@@ -742,6 +993,8 @@ cmd_switch() {
   local magic tracked behind left=""
   require_main
   require_branch
+  wt="$top"
+  unchanged="nothing switched"
   from="$branch"
   [ "$from" != "$target" ] || die 3 "the main folder is on $target already"
   target_sha="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$target^{commit}")" \
@@ -793,44 +1046,7 @@ cmd_switch() {
     IFS= read -r -d '' path || die 5 "cannot read the paths that differ; nothing switched"
     read -r old_mode new_mode old_blob new_blob status <<< "$meta"
     old_mode="${old_mode#:}"
-    # The folders above the path: git writes into them, whatever they are.
-    up "$path"
-    while [ "$parent" != . ]; do
-      case "$seen" in
-        *"//$parent//"*) break ;;
-      esac
-      seen="$seen$parent//"
-      there="$top/$parent"
-      case "$parent" in
-        *"$nl"*)
-          # The list of mount points holds one path on each line, so it cannot say
-          # whether this folder is one.
-          printf 'LINE_BREAK=%s\n' "$(one_line "$parent")"
-          stopped=yes
-          ;;
-      esac
-      if [ -L "$there" ]; then
-        # A link that the index holds is git's own, and the switch replaces it.
-        if ! is_entry "$parent"; then
-          printf 'THROUGH_LINK=%s\n' "$(one_line "$parent")"
-          stopped=yes
-        fi
-      elif [ -e "$there" ] && [ ! -d "$there" ]; then
-        # A file where the switch needs a folder.
-        if ! is_entry "$parent"; then
-          printf 'IN_THE_WAY=%s\n' "$(one_line "$parent")"
-          stopped=yes
-        fi
-      elif [ -s "$scratch/mounts" ] && [ -d "$there" ] &&
-        grep -qxF -- "$(physical "$there")" "$scratch/mounts"; then
-        printf 'MOUNT_POINT=%s\n' "$(one_line "$parent")"
-        stopped=yes
-      elif [ ! -e "$there" ]; then
-        # A folder that is not there yet: one the switch makes, also when it fails later.
-        printf '%s\0' "$parent" >> "$scratch/absent"
-      fi
-      up "$parent"
-    done
+    check_above "$path"
     if [ "$old_mode" = 160000 ] || [ "$new_mode" = 160000 ]; then
       # A submodule's checkout is a repository of its own, which no check here covers.
       printf 'SUBMODULE=%s\n' "$(one_line "$path")"
@@ -870,6 +1086,7 @@ cmd_switch() {
     # run fails, can have written some paths while the branch stayed, and status hides a
     # new file and a file marked assume-unchanged: "nothing switched" is said only when
     # the index and every path that differs are found as they were.
+    unchanged="look at $top"
     st="$(git -C "$top" status --porcelain --untracked-files=no)" \
       || die 5 "git switch failed, and git status after it; look at $top"
     { [ "$(branch_of "$top")" = "$from" ] && [ "$(git -C "$top" rev-parse HEAD)" = "$head" ] && [ -z "$st" ] &&
@@ -935,6 +1152,457 @@ cmd_hash() {
   done
 }
 
+# Commits the approved change on the task's branch (4.7, step 3): what it stages must be
+# the approved tree, it runs the repository's hooks, and it never amends. The list of
+# copied files is the one copy-local wrote, a path on each line.
+cmd_commit() {
+  [ $# -eq 5 ] || usage
+  local msg="$1" expected="$2" accepted="$3" approved="$4" copied="$5"
+  local count approved_tree entry meta tag mode blob stage path hidden="" found="" index staged now new parents tree changed=no
+  check_id "the expected tip" "$expected"
+  check_id "the accepted base" "$accepted"
+  check_id "the approved tree" "$approved"
+  { [ -f "$msg" ] && [ -s "$msg" ]; } || die 2 "the message file is missing or empty: $msg"
+  [ -f "$copied" ] || die 2 "the list of copied files is not a file: $copied"
+  # Git runs in the task folder, so a relative name is made whole.
+  case "$msg" in
+    /* | ?:[/\\]*) ;;
+    *) msg="$PWD/$msg" ;;
+  esac
+  require_task_here
+  no_operation
+  require_tip "$expected"
+  require_accepted "$accepted"
+  # A task makes two commits at most (4.7, step 4).
+  count="$(git -C "$task_top" rev-list --count "$accepted_sha..$tip")" || die 5 "cannot count the task's commits; nothing changed"
+  [ "$count" -lt 2 ] \
+    || die 3 "the branch $task_branch holds $count commits after the accepted base, and a task makes two at most; nothing committed"
+  [ "$(git -C "$task_top" cat-file -t "$approved" 2>/dev/null)" = tree ] || die 3 "no such tree: $approved"
+  approved_tree="$(git -C "$task_top" rev-parse --verify --quiet "$approved^{tree}")" || die 3 "no such tree: $approved"
+  [ "$approved_tree" != "$(git -C "$task_top" rev-parse "$tip^{tree}")" ] \
+    || die 3 "the approved tree is the one the branch holds already: nothing to commit"
+  wt="$task_top"
+  unchanged="nothing committed"
+  core_symlinks="$(git -C "$wt" config --type=bool --get core.symlinks || true)"
+  core_filemode="$(git -C "$wt" config --type=bool --get core.filemode || true)"
+  set_magic
+  : > "$scratch/copied-specs"
+  while IFS= read -r path || [ -n "$path" ]; do
+    [ -z "$path" ] || printf '%s%s\0' "$magic" "$path" >> "$scratch/copied-specs"
+  done < "$copied"
+  [ -z "$(git -C "$wt" ls-files -u)" ] || die 3 "the index holds unmerged paths; nothing committed"
+  # Git tags a file marked assume-unchanged with a small letter, and one marked
+  # skip-worktree with S; add -A passes over both, and would leave their edits out.
+  # Without -z git quotes a name, so that each entry is one line: the index is read
+  # entry by entry only when some entry carries a flag.
+  git -C "$wt" ls-files -v > "$scratch/tags" || die 5 "cannot list the index; nothing committed"
+  if grep -q -e '^[abcdefghijklmnopqrstuvwxyz] ' -e '^S ' "$scratch/tags"; then
+    git -C "$wt" ls-files -v -s -z > "$scratch/entries" || die 5 "cannot list the index; nothing committed"
+  else
+    : > "$scratch/entries"
+  fi
+  while IFS= read -r -d '' entry; do
+    meta="${entry%%$tab*}"
+    path="${entry#*$tab}"
+    read -r tag mode blob stage <<< "$meta"
+    case "$tag" in
+      [abcdefghijklmnopqrstuvwxyz] | S) ;;
+      *) continue ;;
+    esac
+    if stored_differs "$mode" "$blob" "$path"; then
+      printf 'HIDDEN_EDIT=%s\n' "$(one_line "$path")"
+      hidden=yes
+    fi
+  done < "$scratch/entries"
+  [ -z "$hidden" ] \
+    || die 3 "a file whose flag hides its edit from git differs from the index, and git add would leave the edit out of the commit; nothing committed"
+  # What would be staged is computed in a copy of the index, as the gate computes the
+  # approved tree, so that a refusal leaves the index as it is. The copy keeps the time
+  # of the index: git takes a file whose size and time match its entry as unchanged
+  # unless the index is no newer than the file, and a newer copy would hide an edit made
+  # in the second of the index's last write.
+  index="$(git -C "$wt" rev-parse --path-format=absolute --git-path index)" || die 5 "cannot find the index; nothing committed"
+  cp -p -- "$index" "$scratch/index" || die 5 "cannot copy the index; nothing committed"
+  GIT_INDEX_FILE="$scratch/index" git -C "$wt" add -A >&2 || die 5 "git add failed in a copy of the index; nothing committed"
+  staged="$(GIT_INDEX_FILE="$scratch/index" git -C "$wt" write-tree)" || die 5 "git write-tree failed; nothing committed"
+  if [ -s "$scratch/copied-specs" ]; then
+    GIT_INDEX_FILE="$scratch/index" xargs -0 git -c core.longpaths=true -C "$wt" ls-files -z -- \
+      < "$scratch/copied-specs" > "$scratch/found" || die 5 "cannot look for the copied files; nothing committed"
+    while IFS= read -r -d '' path; do
+      printf 'COPIED_FILE=%s\n' "$(one_line "$path")"
+      found=yes
+    done < "$scratch/found"
+    [ -z "$found" ] || die 3 "a local file that was copied into the task folder would be committed; nothing committed"
+  fi
+  if [ "$staged" != "$approved_tree" ]; then
+    printf 'TREE_STAGED=%s\nTREE_APPROVED=%s\n' "$staged" "$approved_tree"
+    die 3 "what would be committed is not the approved tree: something changed after the approval; nothing committed"
+  fi
+  git -C "$wt" add -A >&2 || die 5 "git add failed, and the index can hold some of the changes staged; nothing committed"
+  staged="$(git -C "$wt" write-tree)" || die 5 "git write-tree failed; the index holds the changes staged; nothing committed"
+  if [ "$staged" != "$approved_tree" ]; then
+    printf 'TREE_STAGED=%s\nTREE_APPROVED=%s\n' "$staged" "$approved_tree"
+    die 5 "the folder changed while this ran: the index holds its changes staged, and they are not the approved tree; nothing committed"
+  fi
+  now="$(git -C "$wt" rev-parse --verify --quiet "refs/heads/$task_branch^{commit}")" || now=""
+  [ "$now" = "$tip" ] || die 5 "the branch $task_branch moved while this ran; nothing committed; look at $wt"
+  # No --no-verify: the repository's hooks run. No --amend: a commit is always new.
+  if ! git -C "$wt" commit --quiet -F "$msg" >&2; then
+    now="$(git -C "$wt" rev-parse --verify --quiet "refs/heads/$task_branch^{commit}")" || now=""
+    [ "$now" = "$tip" ] || die 5 "git commit failed after the branch moved; look at $wt"
+    die 3 "git or a hook refused the commit (see above); nothing was committed, and the changes stay staged"
+  fi
+  new="$(git -C "$wt" rev-parse --verify --quiet "refs/heads/$task_branch^{commit}")" || die 5 "cannot read the commit made; look at $wt"
+  [ "$(git -C "$wt" symbolic-ref --quiet HEAD || true)" = "refs/heads/$task_branch" ] \
+    || die 5 "after the commit $new the task folder is not on $task_branch; look at $wt"
+  parents="$(git -C "$wt" rev-list --parents -n 1 "$new")" || die 5 "cannot read the commit made; look at $wt"
+  [ "$parents" = "$new $tip" ] || die 5 "the branch's new commit $new does not follow $tip alone; look at $wt"
+  tree="$(git -C "$wt" rev-parse "$new^{tree}")" || die 5 "cannot read the commit made; look at $wt"
+  # A hook can stage a copied file that no ignore rule keeps out of it then.
+  if [ -s "$scratch/copied-specs" ]; then
+    GIT_INDEX_FILE="$scratch/committed" git -C "$wt" read-tree "$tree" \
+      || die 5 "cannot read the commit $new to look for copied files; look at $wt"
+    GIT_INDEX_FILE="$scratch/committed" xargs -0 git -c core.longpaths=true -C "$wt" ls-files -z -- \
+      < "$scratch/copied-specs" > "$scratch/found" || die 5 "cannot look for copied files in the commit $new; look at $wt"
+    while IFS= read -r -d '' path; do
+      printf 'COPIED_FILE=%s\n' "$(one_line "$path")"
+      found=yes
+    done < "$scratch/found"
+    if [ -n "$found" ]; then
+      printf 'COMMIT=%s\n' "$new"
+      die 5 "a hook put a local file that was copied into the task folder into the commit $new, which this command neither amends nor resets; the task stays stopped. Look at $wt"
+    fi
+  fi
+  [ "$tree" = "$approved_tree" ] || changed=yes
+  printf 'COMMIT=%s\nPARENT=%s\nTREE_APPROVED=%s\nTREE_COMMITTED=%s\nHOOK_CHANGED=%s\n' \
+    "$new" "$tip" "$approved_tree" "$tree" "$changed"
+}
+
+# rebase_stopped <onto>: the rebase stopped, and stays as git left it. At a conflict it
+# names each file and exits 4; stopped for another reason, it exits 5.
+rebase_stopped() {
+  local entry path last="" any="" at
+  at="$(git -C "$task_top" rev-parse --verify --quiet REBASE_HEAD)" || at=""
+  printf 'ONTO=%s\nSTOPPED_AT=%s\n' "$1" "$at"
+  git -C "$task_top" ls-files -u -z > "$scratch/unmerged" \
+    || die 5 "the rebase stopped, and its unmerged paths cannot be listed; it stays as git left it in $task_top"
+  # A path has a line for each of its stages, one after the other.
+  while IFS= read -r -d '' entry; do
+    path="${entry#*$tab}"
+    [ "$path" != "$last" ] || continue
+    last="$path"
+    printf 'CONFLICT=%s\n' "$(one_line "$path")"
+    any=yes
+  done < "$scratch/unmerged"
+  [ -n "$any" ] || die 5 "the rebase stopped without a conflict (see git's message above); it stays as git left it in $task_top"
+  die 4 "the rebase stopped at a conflict and stays as git left it: resolve it in $task_top, stage the resolution, and run resolve-continue"
+}
+
+# rebase_ended <onto>: the rebase is over, so the task folder must be on its branch
+# again (rule 1), whose tip holds <onto>.
+rebase_ended() {
+  local now nothing=no
+  [ "$(branch_of "$task_top")" = "$task_branch" ] \
+    || die 5 "the rebase ended, but the task folder is not on $task_branch; look at $task_top"
+  now="$(git -C "$task_top" rev-parse --verify --quiet "refs/heads/$task_branch^{commit}")" \
+    || die 5 "cannot read the branch $task_branch after the rebase; look at $task_top"
+  git -C "$task_top" merge-base --is-ancestor "$1" "$now" \
+    || die 5 "after the rebase the branch $task_branch does not hold $1; look at $task_top"
+  # Replaying the task's commits changed nothing: the base holds the change already.
+  [ "$now" != "$1" ] || nothing=yes
+  printf 'TIP=%s\nNOTHING_TO_MERGE=%s\n' "$now" "$nothing"
+}
+
+# check_rewritten <file>: for each tracked path of the NUL-separated list, the folders
+# above it, and whether the file is what git writes out for it (rule 6). A rebase writes
+# over a file that is not: LOCAL_BYTES. A submodule's checkout is a repository of its
+# own, which no check here covers: SUBMODULE.
+check_rewritten() {
+  local entry meta path mode blob stage
+  [ -s "$1" ] || return 0
+  xargs -0 git -c core.longpaths=true --literal-pathspecs -C "$wt" ls-files -s -z -- \
+    < "$1" > "$scratch/tracked" || die 5 "cannot list the tracked files; $unchanged"
+  while IFS= read -r -d '' entry; do
+    meta="${entry%%$tab*}"
+    path="${entry#*$tab}"
+    read -r mode blob stage <<< "$meta"
+    check_above "$path"
+    if [ "$mode" = 160000 ]; then
+      stop_at SUBMODULE "$path"
+    elif [ ! -e "$wt/$path" ] && [ ! -L "$wt/$path" ]; then
+      # A file that a flag keeps git from seeing gone: nothing is there to lose.
+      continue
+    elif ! is_git_output "$mode" "$blob" "$path"; then
+      stop_at LOCAL_BYTES "$path"
+    fi
+  done < "$scratch/tracked"
+}
+
+# add_paths <from> <to> <git args...>: runs git diff-tree with the args, -r -z --raw
+# --no-renames, and adds each path it prints to the NUL-separated list <to>. A change
+# to or from a submodule stops the command: SUBMODULE.
+add_paths() {
+  local list="$1" meta path old_mode new_mode old_blob new_blob status
+  shift
+  git -C "$wt" diff-tree -r -z --raw --no-renames "$@" > "$scratch/diff" \
+    || die 5 "cannot list the paths the rebase writes; $unchanged"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the rebase writes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    old_mode="${old_mode#:}"
+    if [ "$old_mode" = 160000 ] || [ "$new_mode" = 160000 ]; then
+      stop_at SUBMODULE "$path"
+    fi
+    printf '%s\0' "$path" >> "$list"
+  done < "$scratch/diff"
+}
+
+# Refuses a git whose merge-tree cannot work out a merge without writing it, which came
+# with git 2.38.
+require_merge_tree() {
+  local usage_text
+  usage_text="$(git merge-tree -h 2>&1)" || true
+  case "$usage_text" in
+    *--write-tree*) ;;
+    *) die 3 "this command needs git 2.38 or newer, whose merge-tree works out what a rebase writes; $unchanged" ;;
+  esac
+}
+
+# simulate_picks <tree> <file> <list> <aside>: what each pick of the commits in <file>,
+# oldest first, writes onto <tree>, as git's merge works it out in merge-tree without
+# writing anything: the merge follows a rename of a file or of a folder to where the
+# change then goes, which the commits' own paths do not show. The paths that differ
+# between each pick's tree and the tree before it go to the NUL-separated <list>; for a
+# file that the merge moved aside, as <path>~<label>, the <path> goes to <aside>. The
+# picks stop at the first one that conflicts, as the rebase does.
+simulate_picks() {
+  local ours="$1" commit parent temp out rc result name label suffix
+  while IFS= read -r commit; do
+    parent="$(git -C "$wt" rev-parse --verify --quiet "$commit^")" \
+      || die 5 "cannot read the parent of the commit $commit; $unchanged"
+    # A commit of <tree> on the pick's own parent, which belongs to no branch: merge-tree
+    # then merges from that parent, as the pick does.
+    temp="$(GIT_AUTHOR_NAME=worktree.sh GIT_AUTHOR_EMAIL=worktree.sh@example.invalid \
+      GIT_COMMITTER_NAME=worktree.sh GIT_COMMITTER_EMAIL=worktree.sh@example.invalid \
+      git -C "$wt" commit-tree --no-gpg-sign -p "$parent" -m "what a pick writes" "$ours")" \
+      || die 5 "cannot work out what the rebase writes; $unchanged"
+    rc=0
+    out="$(git -C "$wt" merge-tree --write-tree "$temp" "$commit")" || rc=$?
+    [ "$rc" -le 1 ] || die 5 "git merge-tree failed; $unchanged"
+    # The first line is the merged tree; what follows names the conflicts.
+    result="${out%%$nl*}"
+    git -C "$wt" diff-tree -r -z --no-renames --name-only "$ours" "$result" > "$scratch/pick" \
+      || die 5 "cannot work out what the rebase writes; $unchanged"
+    cat -- "$scratch/pick" >> "$3" || die 5 "cannot work out what the rebase writes; $unchanged"
+    # merge-tree labels the sides by the ids it was given.
+    while IFS= read -r -d '' name; do
+      for label in "$temp" "$commit"; do
+        suffix="~$label"
+        case "$name" in
+          *"$suffix"*) printf '%s\0' "${name%%$suffix*}" >> "$4" ;;
+        esac
+      done
+    done < "$scratch/pick"
+    [ "$rc" -eq 0 ] || break
+    ours="$result"
+  done < "$2"
+}
+
+# Rebases the task's branch onto the tip of its base (4.7, step 5). It never aborts a
+# rebase: one that stops at a conflict stays as git left it, for resolve-continue.
+cmd_rebase() {
+  [ $# -eq 3 ] || usage
+  local base="$1" expected="$2" accepted="$3" base_sha st commit path record rc=0 stopped="" seen="//"
+  case "$base" in
+    '' | -*) die 2 "the base must be the name of a branch: '$base'" ;;
+  esac
+  check_id "the expected tip" "$expected"
+  check_id "the accepted base" "$accepted"
+  require_task_here
+  no_operation
+  [ "$base" != "$task_branch" ] || die 3 "the base cannot be the task's own branch"
+  require_tip "$expected"
+  require_accepted "$accepted"
+  # Each change and each file that git neither tracks nor ignores is named: one can be
+  # where the rebase writes.
+  git -C "$task_top" status --porcelain=v1 -z --no-renames --untracked-files=all > "$scratch/status" \
+    || die 5 "git status failed in $task_top"
+  while IFS= read -r -d '' record; do
+    if [ "${record:0:2}" = '??' ]; then
+      stop_at UNTRACKED "${record:3}"
+    else
+      stop_at UNCOMMITTED "${record:3}"
+    fi
+  done < "$scratch/status"
+  [ -z "$stopped" ] \
+    || die 3 "the task folder has uncommitted changes or files that git does not track, named above; nothing changed"
+  # The base is read once: its checks and the rebase use this commit.
+  base_sha="$(git -C "$task_top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || die 3 "there is no branch $base"
+  # Rule 3: a base that moved other than forward could take back what the user removed.
+  if ! git -C "$task_top" merge-base --is-ancestor "$accepted_sha" "$base_sha"; then
+    printf 'BASE_SHA=%s\n' "$base_sha"
+    die 3 "the base $base, at $base_sha, does not descend from the accepted base $accepted_sha: it moved other than forward, as after a reset; nothing changed"
+  fi
+  if [ "$base_sha" = "$accepted_sha" ]; then
+    printf 'BASE_MOVED=no\nBASE_SHA=%s\nTIP=%s\n' "$base_sha" "$tip"
+    return 0
+  fi
+  # Rule 4: git treats an ignored file as expendable, so the paths the rebase writes are
+  # checked first. The commits it replays are those of the branch that the base lacks.
+  wt="$task_top"
+  unchanged="nothing changed"
+  core_symlinks="$(git -C "$wt" config --type=bool --get core.symlinks || true)"
+  core_filemode="$(git -C "$wt" config --type=bool --get core.filemode || true)"
+  set_magic
+  find_mounts "$wt" "$scratch/mounts"
+  : > "$scratch/absent"
+  : > "$scratch/new-paths"
+  : > "$scratch/rewritten"
+  git -C "$wt" rev-list "$base_sha..$tip" > "$scratch/replayed" || die 5 "cannot list the commits to replay; nothing changed"
+  # Paths the task's tip does not track and the rebase writes: tracked in the base's tip,
+  # or in a commit it replays. Then the tracked files it rewrites: those whose version
+  # differs between the task's tip and the base's tip, and those a replayed commit changes.
+  add_paths "$scratch/new-paths" --diff-filter=A "$tip" "$base_sha"
+  add_paths "$scratch/rewritten" "$tip" "$base_sha"
+  while IFS= read -r commit; do
+    add_paths "$scratch/new-paths" --diff-filter=A "$tip" "$commit"
+    add_paths "$scratch/rewritten" "$commit^" "$commit"
+  done < "$scratch/replayed"
+  # And what each pick writes onto the base's tip, which follows the base's renames.
+  require_merge_tree
+  git -C "$wt" rev-list --reverse "$base_sha..$tip" > "$scratch/picks" || die 5 "cannot list the commits to replay; nothing changed"
+  : > "$scratch/picked"
+  : > "$scratch/aside"
+  simulate_picks "$(git -C "$wt" rev-parse "$base_sha^{tree}")" "$scratch/picks" "$scratch/picked" "$scratch/aside"
+  cat -- "$scratch/picked" >> "$scratch/new-paths" && cat -- "$scratch/picked" >> "$scratch/rewritten" \
+    || die 5 "cannot list the paths the rebase writes; nothing changed"
+  while IFS= read -r -d '' path; do
+    check_above "$path"
+  done < "$scratch/new-paths"
+  untracked_at "$scratch/new-paths"
+  untracked_aside "$scratch/aside"
+  check_rewritten "$scratch/rewritten"
+  [ -z "$stopped" ] || die 3 "the rebase would write where git cannot restore what is there; nothing changed"
+  # --merge and -c rebase.updateRefs=false: the user's settings choose neither the backend
+  # nor which other branches move along. --reapply-cherry-picks: a commit is dropped only
+  # when replaying it changes nothing, not because the base once held the same patch.
+  GIT_EDITOR=true git -C "$wt" -c rebase.updateRefs=false rebase --merge --reapply-cherry-picks \
+    --no-autostash --no-rerere-autoupdate --quiet "$base_sha" >&2 || rc=$?
+  if rebase_in_progress "$wt"; then
+    rebase_stopped "$base_sha"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    # Git can refuse before it begins, as a pre-rebase hook can make it. What such a hook
+    # writes besides is its own, and git's status does not show all of it.
+    st="$(git -C "$wt" status --porcelain --untracked-files=all)" || st=failed
+    if [ "$(branch_of "$wt")" = "$task_branch" ] && [ -z "$st" ] &&
+      [ "$(git -C "$wt" rev-parse --verify --quiet "refs/heads/$task_branch^{commit}")" = "$tip" ]; then
+      die 3 "git refused the rebase (see above): the branch, its commit, and what git status shows are as before, though a hook that ran may have changed other files"
+    fi
+    die 5 "git rebase failed (see above); look at $wt"
+  fi
+  printf 'BASE_MOVED=yes\nBASE_SHA=%s\nOLD_TIP=%s\n' "$base_sha" "$tip"
+  rebase_ended "$base_sha"
+}
+
+# Goes on with a rebase that stopped at a conflict, once its resolution is staged (4.7,
+# step 5). It stages nothing itself: the replayed commit holds what was staged.
+cmd_resolve_continue() {
+  [ $# -eq 1 ] || usage
+  local onto onto_given state record path line cmd commit rest rc=0 stopped="" seen="//" open=""
+  check_id "the commit the rebase is onto" "$1"
+  require_task_here rebasing
+  state="$(git -C "$task_top" rev-parse --path-format=absolute --git-path rebase-merge)" \
+    || die 5 "cannot read the task folder's git state; nothing changed"
+  if [ ! -d "$state" ]; then
+    if rebase_in_progress "$task_top"; then
+      die 3 "the rebase in progress in $task_top is not of git's merge backend, which this script's rebase uses; nothing changed"
+    fi
+    die 3 "no rebase is in progress in $task_top"
+  fi
+  # Rule 1 while HEAD is detached: the rebase started from the task's branch, onto the
+  # commit that the task recorded.
+  names_branch "$state/head-name" "$task_branch" \
+    || die 3 "the rebase in progress did not start from $task_branch; nothing changed"
+  onto_given="$(git -C "$task_top" rev-parse --verify --quiet "$1^{commit}")" || die 3 "no such commit: $1"
+  onto="$(cat -- "$state/onto" 2>/dev/null)" || onto=""
+  [ "$onto" = "$onto_given" ] \
+    || die 3 "the rebase in progress is onto ${onto:-a commit that cannot be read}, not onto $onto_given; nothing changed"
+  if git -C "$task_top" symbolic-ref --quiet HEAD > /dev/null; then
+    die 3 "HEAD is on a branch, which a rebase stopped at a conflict does not leave; nothing changed"
+  fi
+  no_operation rebase
+  # The resolution is what was staged: no path left unmerged, and nothing unstaged.
+  git -C "$task_top" ls-files -u -z > "$scratch/unmerged" || die 5 "cannot list the unmerged paths; nothing changed"
+  while IFS= read -r -d '' record; do
+    path="${record#*$tab}"
+    case "$open" in
+      *"//$path//"*) continue ;;
+    esac
+    open="$open$path//"
+    printf 'UNMERGED=%s\n' "$(one_line "$path")"
+  done < "$scratch/unmerged"
+  [ "$open" = "" ] || die 3 "a path is still unmerged: resolve it and stage it; nothing changed"
+  git -C "$task_top" status --porcelain=v1 -z --no-renames --untracked-files=all > "$scratch/status" \
+    || die 5 "git status failed in $task_top; nothing changed"
+  while IFS= read -r -d '' record; do
+    path="${record:3}"
+    if [ "${record:0:2}" = '??' ]; then
+      printf 'UNTRACKED=%s\n' "$(one_line "$path")"
+      stopped=yes
+    elif [ "${record:1:1}" != ' ' ]; then
+      printf 'UNSTAGED=%s\n' "$(one_line "$path")"
+      stopped=yes
+    fi
+  done < "$scratch/status"
+  [ -z "$stopped" ] \
+    || die 3 "a change is not staged, or a file that git does not track is in the task folder: stage the resolution, or move away what is not part of it; nothing changed"
+  # Rule 4 again, for the commits still to replay, against the folder as it is now.
+  wt="$task_top"
+  unchanged="the rebase stays stopped, with its resolution"
+  core_symlinks="$(git -C "$wt" config --type=bool --get core.symlinks || true)"
+  core_filemode="$(git -C "$wt" config --type=bool --get core.filemode || true)"
+  set_magic
+  find_mounts "$wt" "$scratch/mounts"
+  : > "$scratch/absent"
+  : > "$scratch/written"
+  : > "$scratch/picks"
+  [ -f "$state/git-rebase-todo" ] || die 5 "cannot read the rest of the rebase; it stays stopped, with its resolution"
+  while IFS= read -r line || [ -n "$line" ]; do
+    cmd="" commit=""
+    read -r cmd commit rest <<< "$line" || true
+    case "$cmd" in
+      '' | '#'* | noop) continue ;;
+      pick | p) ;;
+      *) die 3 "the rest of the rebase holds a step other than a pick ($cmd), which this command does not go on with; the rebase stays stopped, with its resolution" ;;
+    esac
+    commit="$(git -C "$wt" rev-parse --verify --quiet "$commit^{commit}")" \
+      || die 5 "cannot read a commit still to replay; the rebase stays stopped, with its resolution"
+    add_paths "$scratch/written" "$commit^" "$commit"
+    printf '%s\n' "$commit" >> "$scratch/picks"
+  done < "$state/git-rebase-todo"
+  # And what those picks write onto the staged resolution, which follows the base's
+  # renames. The index has no unmerged path here, so it makes a tree.
+  require_merge_tree
+  : > "$scratch/aside"
+  simulate_picks "$(git -C "$wt" write-tree)" "$scratch/picks" "$scratch/written" "$scratch/aside"
+  while IFS= read -r -d '' path; do
+    check_above "$path"
+  done < "$scratch/written"
+  untracked_at "$scratch/written"
+  untracked_aside "$scratch/aside"
+  check_rewritten "$scratch/written"
+  [ -z "$stopped" ] \
+    || die 3 "the rest of the rebase would write where git cannot restore what is there; it does not go on, and the resolution stays as it is"
+  GIT_EDITOR=true git -C "$wt" -c rebase.updateRefs=false rebase --continue >&2 || rc=$?
+  if rebase_in_progress "$wt"; then
+    rebase_stopped "$onto"
+  fi
+  [ "$rc" -eq 0 ] || die 5 "git rebase --continue failed (see above); look at $wt"
+  printf 'ONTO=%s\n' "$onto"
+  rebase_ended "$onto"
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -944,5 +1612,8 @@ case "$command" in
   copy-local) cmd_copy_local "$@" ;;
   switch) cmd_switch "$@" ;;
   hash) cmd_hash "$@" ;;
+  commit) cmd_commit "$@" ;;
+  rebase) cmd_rebase "$@" ;;
+  resolve-continue) cmd_resolve_continue "$@" ;;
   *) usage ;;
 esac

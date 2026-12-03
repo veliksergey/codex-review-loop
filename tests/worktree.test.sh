@@ -218,6 +218,21 @@ done
 exec "$real_git" "\$@"
 EOF
 chmod +x "$tmp/bin-keepdeleted/git" || abort "chmod file-keeping stand-in"
+# A git whose listing of files it does not track passes over a folder it could not open,
+# with the warning and the exit code 0 that git gives then.
+mkdir -p "$tmp/bin-lswarn" || abort "stand-in folder"
+cat > "$tmp/bin-lswarn/git" <<EOF || abort "warning stand-in"
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = --others ]; then
+    "$real_git" "\$@" || exit \$?
+    echo "warning: could not open directory 'node_modules/lib/': Permission denied" >&2
+    exit 0
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/bin-lswarn/git" || abort "chmod warning stand-in"
 
 # new_repo <case>: sets $repo to a fresh repository $tmp/<case>/app with one commit on
 # main, and $logs to a folder beside it for a list file.
@@ -1497,6 +1512,597 @@ check "switch: a lock without a holder file is left alone, and no command to rem
 rmdir "$lock" || abort "remove the lock"
 out="$(cd "$repo" && WORKTREE_LOCK_WAIT=soon bash "$wt_sh" switch 2>"$tmp/stderr")"; rc=$?
 check "switch: a wait that is no number: usage error" eval '[ "$rc" -eq 2 ] && on_branch "$repo" main && [ ! -e "$lock" ]'
+
+# --- commit, rebase, resolve-continue: helpers ---------------------------------------
+# make_task: gives $repo the task folder $task on task/feat from main, as create makes
+# it. $start is that commit; $list is an empty list of copied files and $msg a message
+# file, both outside the repository.
+make_task() {
+  task="$repo-feat"
+  git -C "$repo" worktree add -q --no-track -b task/feat "$task" main || abort "task folder"
+  start="$(sha "$repo" main)"
+  list="$logs/copied-files.txt"
+  msg="$logs/message"
+  : > "$list" && printf 'The task'"'"'s change\n' > "$msg" || abort "list and message"
+}
+# gate <folder>: the tree object of the folder as the gate takes it: from a copy of the
+# index that keeps its time, with git add -A.
+gate() {
+  local index
+  index="$(git -C "$1" rev-parse --path-format=absolute --git-path index)" &&
+    cp -p "$index" "$tmp/gate-index" &&
+    GIT_INDEX_FILE="$tmp/gate-index" git -C "$1" add -A &&
+    GIT_INDEX_FILE="$tmp/gate-index" git -C "$1" write-tree
+}
+# task_commit <expected tip>: commits the task folder's changes with the script, as the
+# gate approves them; sets $tip.
+task_commit() {
+  approved="$(gate "$task")" || abort "gate"
+  run_in "$task" commit "$msg" "$1" "$start" "$approved" "$list"
+  [ "$rc" -eq 0 ] || abort "the task's commit: rc=$rc $(tr '\n' ' ' < "$tmp/stderr")"
+  tip="$(sha "$task" HEAD)"
+}
+in_rebase() { [ -d "$(git -C "$1" rev-parse --path-format=absolute --git-path rebase-merge)" ]; }
+detached() { ! git -C "$1" symbolic-ref --quiet HEAD > /dev/null; }
+crlf_in() { [ "$(od -c "$1" | grep -c '\\r')" -gt 0 ]; }
+nothing_staged() { git -C "$1" diff --cached --quiet; }
+# hook <name> <body>: a hook of $repo, which every worktree of it runs.
+hook() { printf '#!/bin/sh\n%s\n' "$2" > "$repo/.git/hooks/$1" && chmod +x "$repo/.git/hooks/$1" || abort "hook $1"; }
+
+# --- commit, rebase, resolve-continue: where they run (rule 1) ------------------------
+new_repo identity
+make_task
+approved="$(gate "$task")" || abort "gate"
+for where in "$repo" "$tmp/identity/elsewhere" "$task"; do
+  case "$where" in
+    "$repo") what="the main folder" ;;
+    "$task")
+      what="a task folder with a sparse checkout"
+      git -C "$task" config core.sparseCheckout true || abort "sparse checkout"
+      ;;
+    *)
+      what="a folder that is not a task's own"
+      git -C "$repo" worktree add -q --no-track -b elsewhere "$where" main || abort "another worktree"
+      ;;
+  esac
+  run_in "$where" commit "$msg" "$start" "$start" "$approved" "$list"
+  check "commit: refused in $what, and nothing changes" \
+    eval '[ "$rc" -eq 3 ] && [ "$(sha "$task" refs/heads/task/feat)" = "$start" ] && nothing_staged "$where"'
+  run_in "$where" rebase main "$start" "$start"
+  check "rebase: refused in $what" eval '[ "$rc" -eq 3 ] && ! in_rebase "$where"'
+  run_in "$where" resolve-continue "$start"
+  check "resolve-continue: refused in $what" [ "$rc" -eq 3 ]
+done
+check "commit, rebase, resolve-continue: a sparse checkout is named as the reason" said "sparse checkout"
+git -C "$task" config --unset core.sparseCheckout || abort "no sparse checkout"
+run_in "$task" commit "$msg" "$start" "$start"
+check "commit: with too few arguments: usage error" [ "$rc" -eq 2 ]
+run_in "$task" commit "$msg" "$start" "$start" "not-a-tree" "$list"
+check "commit: an approved tree that is no object id: usage error" [ "$rc" -eq 2 ]
+run_in "$task" rebase main "$start"
+check "rebase: with too few arguments: usage error" [ "$rc" -eq 2 ]
+run_in "$task" resolve-continue
+check "resolve-continue: without the commit: usage error" [ "$rc" -eq 2 ]
+run_in "$task" resolve-continue "$start"
+check "resolve-continue: refused where no rebase is in progress" eval '[ "$rc" -eq 3 ] && said "no rebase"'
+
+# --- commit (4.7, step 3; rules 2, 6, 7, 8) -----------------------------------------
+new_repo commit
+make_task
+hook pre-commit "echo ran >> '$tmp/commit/hook-ran'"
+echo change >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: the approved change is committed on the task's branch, after the commit given" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val COMMIT)" = "$(sha "$task" refs/heads/task/feat)" ] && [ "$(val PARENT)" = "$start" ] && [ "$(sha "$task" HEAD^)" = "$start" ] && on_branch "$task" task/feat'
+check "commit: the repository's hooks run, and the committed tree is the approved one" \
+  eval '[ -s "$tmp/commit/hook-ran" ] && [ "$(val HOOK_CHANGED)" = no ] && [ "$(val TREE_COMMITTED)" = "$approved" ] && [ "$(sha "$task" "HEAD^{tree}")" = "$approved" ] && [ -z "$(git -C "$task" status --porcelain)" ]'
+first="$(val COMMIT)"
+echo second >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$first" "$start" "$approved" "$list"
+check "commit: a second commit follows the first, and amends nothing" \
+  eval '[ "$rc" -eq 0 ] && [ "$(sha "$task" HEAD^)" = "$first" ] && [ "$(git -C "$task" rev-list --count "$start..HEAD")" -eq 2 ]'
+second="$(val COMMIT)"
+echo third >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$second" "$start" "$approved" "$list"
+check "commit: a third commit after the accepted base is refused" \
+  eval '[ "$rc" -eq 3 ] && [ "$(sha "$task" HEAD)" = "$second" ] && nothing_staged "$task"'
+# Someone else's commit on the task's branch, before the task's next step.
+git -C "$task" commit -qam "someone else" || abort "another commit"
+echo more >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$second" "$first" "$approved" "$list"
+check "commit: a commit someone else made on the task's branch stops it, and nothing is committed" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val TIP)" = "$(sha "$task" HEAD)" ] && [ "$(sha "$task" HEAD^)" = "$second" ] && nothing_staged "$task"'
+
+# An edit of the same size in the second of the index's last write: git sees it only by
+# its content, because the index is no newer than the file. A copy of the index with a
+# newer time would take the file as unchanged. Git compares the time in whole seconds
+# and the size alone here, whatever the system keeps besides.
+new_repo commitracy
+{ git -C "$repo" config core.trustctime false && git -C "$repo" config core.checkStat minimal; } || abort "stat settings"
+make_task
+touch -r "$task/b.txt" "$tmp/commitracy/stamp" && sed 's/^line3$/edit3/' "$repo/b.txt" > "$task/b.txt" &&
+  touch -r "$tmp/commitracy/stamp" "$task/b.txt" &&
+  touch -r "$task/b.txt" "$(git -C "$task" rev-parse --path-format=absolute --git-path index)" || abort "an edit in the same second"
+if ! git -C "$task" diff --quiet -- b.txt; then
+  approved="$(gate "$task")" || abort "gate"
+  run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+  check "commit: an edit of the same size in the second of the index's last write is seen, and committed" \
+    eval '[ "$rc" -eq 0 ] && [ "$(git -C "$task" show HEAD:b.txt | sed -n 3p)" = edit3 ]'
+else
+  skip "commit: an edit in the second of the index's last write: git does not see it here"
+fi
+
+# A refusal by a hook, an edit saved after the gate, and nothing to commit.
+new_repo approval
+make_task
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: an approved tree that the branch holds already: nothing to commit" \
+  eval '[ "$rc" -eq 3 ] && [ "$(sha "$task" HEAD)" = "$start" ]'
+echo change >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+echo "saved after the gate" >> "$task/src/a.txt" || abort "later edit"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: an edit saved after the gate is caught by the approved tree, and the index stays as it was" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val TREE_APPROVED)" = "$approved" ] && [ "$(val TREE_STAGED)" != "$approved" ] && [ "$(sha "$task" HEAD)" = "$start" ] && nothing_staged "$task"'
+approved="$(gate "$task")" || abort "gate"
+hook pre-commit "exit 1"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: a hook that refuses stops it, with exit 3 and nothing committed" \
+  eval '[ "$rc" -eq 3 ] && said "refused the commit" && [ "$(sha "$task" HEAD)" = "$start" ]'
+
+# Edits git hides (rule 6): of a flag, which add -A would leave out; and bytes git does
+# not store, which the repository's own setting keeps out of every commit.
+new_repo commitflags
+{ printf 'crlf.txt text eol=lf\n' > "$repo/.gitattributes" && printf 'one\ntwo\n' > "$repo/crlf.txt" &&
+  git -C "$repo" add -A && git -C "$repo" commit -q -m "a text file"; } || abort "attributes"
+make_task
+echo change >> "$task/src/a.txt" || abort "edit"
+git -C "$task" update-index --assume-unchanged b.txt && echo hidden-edit >> "$task/b.txt" || abort "assume-unchanged"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: a file marked assume-unchanged with an edit is refused, and nothing is staged" \
+  eval '[ "$rc" -eq 3 ] && has_line HIDDEN_EDIT=b.txt && [ "$(sha "$task" HEAD)" = "$start" ] && nothing_staged "$task" && [ "$(tail -n 1 "$task/b.txt")" = hidden-edit ]'
+{ git -C "$task" update-index --no-assume-unchanged b.txt && git -C "$task" checkout -- b.txt &&
+  git -C "$task" update-index --skip-worktree b.txt && echo hidden-edit >> "$task/b.txt"; } || abort "skip-worktree"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: a file marked skip-worktree with an edit is refused" eval '[ "$rc" -eq 3 ] && has_line HIDDEN_EDIT=b.txt'
+{ git -C "$task" update-index --no-skip-worktree b.txt && git -C "$task" checkout -- b.txt &&
+  printf 'one\r\ntwo\r\n' > "$task/crlf.txt" && git -C "$task" add crlf.txt 2>/dev/null; } || abort "CRLF on disk"
+if [ -z "$(git -C "$task" status --porcelain -- crlf.txt)" ]; then
+  approved="$(gate "$task")" || abort "gate"
+  run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+  check "commit: a tracked file with bytes git does not store does not stop it, and keeps its bytes" \
+    eval '[ "$rc" -eq 0 ] && [ "$(sha "$task" HEAD:crlf.txt)" = "$(sha "$task" "$start:crlf.txt")" ] && crlf_in "$task/crlf.txt"'
+else
+  skip "commit: a tracked file with bytes git does not store: git shows the file as changed here"
+fi
+
+# A hook that changes what is committed, and one that puts a copied file in it.
+new_repo commithook
+make_task
+hook pre-commit "echo from-the-hook >> src/hooked.txt && git add src/hooked.txt"
+echo change >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: a hook that changes the commit: the committed tree differs from the approved one, and that is reported" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val HOOK_CHANGED)" = yes ] && [ "$(val TREE_COMMITTED)" != "$approved" ] && [ "$(val TREE_COMMITTED)" = "$(sha "$task" "HEAD^{tree}")" ]'
+first="$(sha "$task" HEAD)"
+cp "$repo/.env.local" "$task/.env.local" && printf '.env.local\n' > "$list" || abort "a copied file"
+hook pre-commit "git add -f .env.local"
+echo again >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$first" "$start" "$approved" "$list"
+check "commit: a hook that stages a copied file: the file and the commit are named, exit 5, and nothing is amended or reset" \
+  eval '[ "$rc" -eq 5 ] && has_line COPIED_FILE=.env.local && [ "$(val COMMIT)" = "$(sha "$task" HEAD)" ] && [ "$(sha "$task" HEAD^)" = "$first" ] && git -C "$task" cat-file -e HEAD:.env.local'
+
+# A copied file that would be committed: the task stopped ignoring it.
+new_repo commitcopied
+make_task
+cp "$repo/.env.local" "$task/.env.local" && printf '.env.local\n' > "$list" || abort "a copied file"
+printf 'node_modules/\n' > "$task/.gitignore" || abort "ignore rules"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$start" "$start" "$approved" "$list"
+check "commit: a copied file that would be committed is refused, and nothing is staged" \
+  eval '[ "$rc" -eq 3 ] && has_line COPIED_FILE=.env.local && [ "$(sha "$task" HEAD)" = "$start" ] && nothing_staged "$task"'
+
+# --- rebase (4.7, step 5; rules 2 to 4) ---------------------------------------------
+new_repo rebase
+make_task
+echo task >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a base that has not moved is said so, and nothing changes" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val BASE_MOVED)" = no ] && [ "$(sha "$task" HEAD)" = "$tip" ]'
+commit_file "$repo" dev.txt dev "the base moves" || abort "base change"
+echo uncommitted >> "$task/b.txt" || abort "edit"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: an uncommitted change stops it" eval '[ "$rc" -eq 3 ] && [ "$(sha "$task" HEAD)" = "$tip" ] && ! in_rebase "$task"'
+git -C "$task" checkout -- b.txt || abort "restore"
+run_in "$task" rebase main "$start" "$start"
+check "rebase: a branch that is not at the commit given stops it" eval '[ "$rc" -eq 3 ] && [ "$(val TIP)" = "$tip" ] && [ "$(sha "$task" HEAD)" = "$tip" ]'
+# A pre-rebase hook that writes an ignored file and refuses: git's state is as before, and
+# the message claims no more than that.
+hook pre-rebase "mkdir -p node_modules && echo ran > node_modules/pre-rebase.log && exit 1"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a pre-rebase hook that refuses gives exit 3, and the message claims nothing of the files git does not show" \
+  eval '[ "$rc" -eq 3 ] && said "refused the rebase" && said "may have changed" && [ "$(sha "$task" HEAD)" = "$tip" ] && ! in_rebase "$task" && [ -s "$task/node_modules/pre-rebase.log" ]'
+rm -f "$repo/.git/hooks/pre-rebase" || abort "remove the hook"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: onto a base that moved, the task's commit is replayed, and the branch is checked out" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val BASE_MOVED)" = yes ] && [ "$(val BASE_SHA)" = "$(sha "$repo" main)" ] && [ "$(val OLD_TIP)" = "$tip" ] && [ "$(val TIP)" = "$(sha "$task" HEAD)" ] && [ "$(sha "$task" HEAD^)" = "$(sha "$repo" main)" ] && on_branch "$task" task/feat && [ "$(val NOTHING_TO_MERGE)" = no ]'
+rebased="$(val TIP)"
+accepted="$(val BASE_SHA)"
+git -C "$task" commit -q --allow-empty -m "someone else" || abort "another commit"
+run_in "$task" rebase main "$rebased" "$accepted"
+check "rebase: a commit someone else added on the task's branch after the rebase stops it" eval '[ "$rc" -eq 3 ] && [ "$(sha "$task" HEAD^)" = "$rebased" ]'
+echo more >> "$task/src/a.txt" || abort "edit"
+approved="$(gate "$task")" || abort "gate"
+run_in "$task" commit "$msg" "$rebased" "$accepted" "$approved" "$list"
+check "commit: a commit someone else added after the rebase stops it too" eval '[ "$rc" -eq 3 ] && nothing_staged "$task"'
+
+# Rule 3: a base reset to an older commit.
+new_repo rebasereset
+commit_file "$repo" later.txt later "a later base" || abort "base change"
+make_task
+echo task >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+git -C "$repo" reset -q --hard HEAD^ || abort "reset the base"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a base reset to an older commit stops it, and nothing changes" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val BASE_SHA)" = "$(sha "$repo" main)" ] && [ "$(sha "$task" HEAD)" = "$tip" ] && ! in_rebase "$task"'
+
+# Rule 4: a path that the rebase writes where git does not track what is there.
+new_repo rebaseignored
+make_task
+echo task >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+{ mkdir -p "$repo/config" && echo tracked > "$repo/config/local.json" && git -C "$repo" add -f config/local.json &&
+  git -C "$repo" commit -q -m "the base tracks the file"; } || abort "the base tracks an ignored path"
+mkdir -p "$task/config" && echo only-copy > "$task/config/local.json" || abort "ignored file"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a base that tracks a path where the task folder keeps an ignored file stops before it runs" \
+  eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=config/local.json && [ "$(cat "$task/config/local.json")" = only-copy ] && [ "$(sha "$task" HEAD)" = "$tip" ] && ! in_rebase "$task"'
+out="$(cd "$task" && GIT_LITERAL_PATHSPECS=1 bash "$wt_sh" rebase main "$tip" "$start" 2>"$tmp/stderr")"
+rc=$?
+check "rebase: a caller's GIT_LITERAL_PATHSPECS does not hide that ignored file" \
+  eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=config/local.json && [ "$(cat "$task/config/local.json")" = only-copy ] && ! in_rebase "$task"'
+rm -rf "$task/config" && echo file > "$task/config" || abort "a file named config"
+printf 'config\n' >> "$repo/.git/info/exclude" || abort "exclude"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: an ignored file where the base needs a folder stops it" \
+  eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=config && [ "$(cat "$task/config")" = file ]'
+commit_file "$repo" plain.txt tracked "the base tracks plain.txt" || abort "base change"
+echo "my own" > "$task/plain.txt" || abort "an untracked file"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a file that git neither tracks nor ignores where the base tracks a path stops it, and is named" \
+  eval '[ "$rc" -eq 3 ] && has_line UNTRACKED=plain.txt && [ "$(cat "$task/plain.txt")" = "my own" ] && ! in_rebase "$task"'
+
+# A folder that the base renamed: git's merge takes a file that the task adds there to
+# the folder's new name, which neither the base's tip nor the task's commits hold.
+new_repo rebasefolder
+{ mkdir -p "$repo/old" && echo x > "$repo/old/x.txt" && echo y > "$repo/old/y.txt" && git -C "$repo" add old &&
+  git -C "$repo" commit -q -m "a folder"; } || abort "a folder"
+make_task
+echo added > "$task/old/added.txt" || abort "a new file"
+task_commit "$start"
+git -C "$repo" mv old new && git -C "$repo" commit -q -m "the base renames the folder" || abort "rename the folder"
+printf 'new/added.txt\n' >> "$repo/.git/info/exclude" && mkdir -p "$task/new" && echo only-copy > "$task/new/added.txt" || abort "ignored file"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: an ignored file where git's merge takes a file the task adds in a folder the base renamed stops it" \
+  eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=new/added.txt && [ "$(cat "$task/new/added.txt")" = only-copy ] && ! in_rebase "$task"'
+
+# A file that must give way to a folder: git writes it as <path>~HEAD in a rebase, a
+# name that merge-tree, which labels the sides otherwise, does not give.
+new_repo rebaseaside
+make_task
+mkdir -p "$task/node" && echo child > "$task/node/child" || abort "a folder"
+task_commit "$start"
+commit_file "$repo" node "the base's file" "the base adds a file node" || abort "base change"
+printf 'node~*\n' >> "$repo/.git/info/exclude" && echo only-copy > "$task/node~HEAD" || abort "ignored file"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: an ignored file where git moves a file aside in a conflict, under a label of its own, stops it" \
+  eval '[ "$rc" -eq 3 ] && has_line "IN_THE_WAY=node~HEAD" && [ "$(cat "$task/node~HEAD")" = only-copy ] && ! in_rebase "$task"'
+# An ignored folder at that name, which git would delete to write the file there.
+rm -f "$task/node~HEAD" && mkdir "$task/node~HEAD" && echo keep > "$task/node~HEAD/keep.txt" || abort "ignored folder"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: an ignored folder where git moves a file aside in a conflict stops it, and its file stays" \
+  eval '[ "$rc" -eq 3 ] && has_line "IN_THE_WAY=node~HEAD/keep.txt" && [ "$(cat "$task/node~HEAD/keep.txt")" = keep ] && ! in_rebase "$task"'
+
+# A folder above a path the base starts to track that is another repository: git lists
+# no file inside it, and the rebase would write into it.
+new_repo rebasenested
+make_task
+echo task >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+{ mkdir -p "$repo/node_modules/lib" && echo "the base's" > "$repo/node_modules/lib/file.txt" &&
+  git -C "$repo" add -f node_modules/lib/file.txt && git -C "$repo" commit -q -m "the base tracks a file in node_modules"; } || abort "base change"
+{ mkdir -p "$task/node_modules/lib" && git -C "$task/node_modules/lib" init -q . && echo "only copy" > "$task/node_modules/lib/file.txt"; } || abort "another repository"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a folder above a path it writes that is another repository stops it, and its file stays" \
+  eval '[ "$rc" -eq 3 ] && has_line OTHER_REPOSITORY=node_modules/lib && [ "$(cat "$task/node_modules/lib/file.txt")" = "only copy" ] && ! in_rebase "$task"'
+# Git passes over a folder it may enter and not list, with a warning and exit 0: a listing
+# that is not whole is no answer. With nothing in the way, only the warning can stop it.
+rm -rf "$task/node_modules" || abort "nothing in the way"
+run_with "$tmp/bin-lswarn" "$task" rebase main "$tip" "$start"
+check "rebase: a listing from which git passed over a folder it could not open stops it" \
+  eval '[ "$rc" -eq 3 ] && said "could not list every file" && [ "$(sha "$task" HEAD)" = "$tip" ] && ! in_rebase "$task"'
+mkdir -p "$task/node_modules/lib" && echo "only copy" > "$task/node_modules/lib/file.txt" || abort "ignored file"
+if chmod 300 "$task/node_modules/lib" 2>/dev/null && [ "$(id -u 2>/dev/null)" != 0 ] && ! ls "$task/node_modules/lib" > /dev/null 2>&1; then
+  run_in "$task" rebase main "$tip" "$start"
+  chmod 700 "$task/node_modules/lib"
+  check "rebase: a folder that git may enter and not list, where the rebase writes, stops it, and its file stays" \
+    eval '[ "$rc" -eq 3 ] && said "could not list every file" && [ "$(cat "$task/node_modules/lib/file.txt")" = "only copy" ] && ! in_rebase "$task"'
+else
+  chmod 700 "$task/node_modules/lib" 2>/dev/null
+  skip "rebase: a folder that git may enter and not list: this system lets the folder be listed anyway"
+fi
+
+new_repo rebaseuntrack
+commit_file "$repo" notes.txt "tracked notes" "the base tracks notes" || abort "notes"
+make_task
+{ git -C "$task" rm -q --cached notes.txt && echo notes.txt >> "$task/.gitignore" && echo "my own notes" > "$task/notes.txt"; } || abort "stop tracking"
+task_commit "$start"
+commit_file "$repo" dev.txt dev "the base moves" || abort "base change"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a task that stopped tracking a file and keeps it ignored stops before it runs" \
+  eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=notes.txt && [ "$(cat "$task/notes.txt")" = "my own notes" ] && ! in_rebase "$task"'
+
+new_repo rebasecase
+if [ "$(git -C "$repo" config --bool core.ignorecase)" = true ]; then
+  make_task
+  echo task >> "$task/src/a.txt" || abort "edit"
+  task_commit "$start"
+  commit_file "$repo" Notes.txt tracked "the base tracks Notes.txt" || abort "base change"
+  printf 'notes.txt\n' >> "$repo/.git/info/exclude" && echo only-copy > "$task/notes.txt" || abort "ignored file"
+  run_in "$task" rebase main "$tip" "$start"
+  check "rebase: where the file system ignores case, an ignored file the base tracks in another case stops it" \
+    eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=notes.txt && [ "$(cat "$task/notes.txt")" = only-copy ]'
+else
+  skip "rebase: an ignored file the base tracks in another case: this file system tells case apart"
+fi
+
+# Rule 6: what a rebase would write over that git does not store, or that a flag hides.
+new_repo rebasebytes
+{ printf 'crlf.txt text eol=lf\n' > "$repo/.gitattributes" && printf 'one\ntwo\n' > "$repo/crlf.txt" &&
+  git -C "$repo" add -A && git -C "$repo" commit -q -m "a text file"; } || abort "attributes"
+make_task
+echo task >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+printf 'one\ntwo\nthree\n' > "$repo/crlf.txt" && git -C "$repo" commit -qam "the base changes crlf.txt" || abort "base change"
+printf 'one\r\ntwo\r\n' > "$task/crlf.txt" && git -C "$task" add crlf.txt 2>/dev/null || abort "CRLF on disk"
+if [ -z "$(git -C "$task" status --porcelain)" ]; then
+  run_in "$task" rebase main "$tip" "$start"
+  check "rebase: a tracked file with bytes git does not store, which the rebase would rewrite, stops it before it runs" \
+    eval '[ "$rc" -eq 3 ] && has_line LOCAL_BYTES=crlf.txt && crlf_in "$task/crlf.txt" && ! in_rebase "$task"'
+else
+  skip "rebase: a tracked file with bytes git does not store: git shows the file as changed here"
+fi
+printf 'one\ntwo\n' > "$task/crlf.txt" && git -C "$task" add crlf.txt || abort "restore crlf.txt"
+git -C "$task" update-index --assume-unchanged b.txt && echo hidden-edit >> "$task/b.txt" || abort "assume-unchanged"
+commit_file "$repo" b.txt "the base's b" "the base changes b.txt" || abort "base change"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: an edit hidden by assume-unchanged in a file the rebase would rewrite stops it, and the edit stays" \
+  eval '[ "$rc" -eq 3 ] && has_line LOCAL_BYTES=b.txt && [ "$(tail -n 1 "$task/b.txt")" = hidden-edit ] && ! in_rebase "$task"'
+# A file marked skip-worktree that is not on disk holds nothing to lose.
+{ git -C "$task" update-index --no-assume-unchanged b.txt && git -C "$task" checkout -- b.txt &&
+  git -C "$task" update-index --skip-worktree b.txt && rm -f "$task/b.txt"; } || abort "skip-worktree"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a file marked skip-worktree that is not on disk, which the rebase would rewrite, does not stop it" \
+  eval '[ "$rc" -eq 0 ] && [ "$(sha "$task" HEAD^)" = "$(sha "$repo" main)" ]'
+
+# Step 5: what a rebase keeps, and what it moves.
+new_repo rebasecherry
+make_task
+echo "the task's line" >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+# The base moves first: a cherry-pick onto the same parent in the same second would be
+# the task's own commit, with its id.
+commit_file "$repo" dev.txt dev "the base moves" || abort "base change"
+{ git -C "$repo" cherry-pick "$tip" > /dev/null && git -C "$repo" revert --no-edit HEAD > /dev/null; } || abort "cherry-pick and revert"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a base that cherry-picked the task's change and reverted it: the task's commit is kept" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val NOTHING_TO_MERGE)" = no ] && [ "$(sha "$task" HEAD^)" = "$(sha "$repo" main)" ] && git -C "$task" show HEAD:src/a.txt | grep -qxF "the task'"'"'s line"'
+
+new_repo rebasenothing
+make_task
+echo "the task's line" >> "$task/src/a.txt" || abort "edit"
+task_commit "$start"
+{ commit_file "$repo" dev.txt dev "the base moves" && git -C "$repo" cherry-pick "$tip" > /dev/null; } || abort "cherry-pick"
+git -C "$repo" merge-base --is-ancestor "$tip" main && abort "the base holds the task's own commit"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a base that holds the task's change already: the replayed commit is dropped, and nothing is left to merge" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val NOTHING_TO_MERGE)" = yes ] && [ "$(val TIP)" = "$(sha "$repo" main)" ] && on_branch "$task" task/feat'
+
+new_repo rebaserefs
+if git rebase -h 2>&1 | grep -q update-refs; then
+  make_task
+  echo task >> "$task/src/a.txt" || abort "edit"
+  task_commit "$start"
+  { git -C "$repo" branch backup "$tip" && git -C "$repo" config rebase.updateRefs true; } || abort "a backup branch"
+  commit_file "$repo" dev.txt dev "the base moves" || abort "base change"
+  run_in "$task" rebase main "$tip" "$start"
+  check "rebase: with rebase.updateRefs set, another branch at the task's commit stays where it was" \
+    eval '[ "$rc" -eq 0 ] && [ "$(sha "$repo" refs/heads/backup)" = "$tip" ] && [ "$(sha "$task" HEAD)" != "$tip" ]'
+else
+  skip "rebase: rebase.updateRefs: this git has no --update-refs (it came with git 2.38)"
+fi
+
+# --- a conflict, and resolve-continue -----------------------------------------------
+new_repo conflict
+make_task
+sed 's/^line3$/task3/' "$repo/b.txt" > "$task/b.txt" || abort "edit"
+task_commit "$start"
+sed 's/^line3$/base3/' "$repo/b.txt" > "$tmp/conflict/b.txt" && cp "$tmp/conflict/b.txt" "$repo/b.txt" &&
+  git -C "$repo" commit -qam "the base changes line 3" || abort "base change"
+onto="$(sha "$repo" main)"
+# A hook that git runs when the rebase checks out the base, before the conflict.
+hook post-checkout "mkdir -p node_modules && echo \"\$*\" >> node_modules/hook-wrote"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a conflict exits 4, names the file, and stays stopped as git left it, with no abort" \
+  eval '[ "$rc" -eq 4 ] && has_line CONFLICT=b.txt && [ "$(val ONTO)" = "$onto" ] && [ "$(val STOPPED_AT)" = "$tip" ] && in_rebase "$task" && detached "$task"'
+check "rebase: a file that a hook wrote when the rebase checked out the base is still there" [ -s "$task/node_modules/hook-wrote" ]
+check "rebase, resolve-continue: the script holds no command that aborts a rebase" eval '! grep -q -e "--abort" "$wt_sh"'
+rm -f "$repo/.git/hooks/post-checkout" || abort "remove the hook"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: refused while a path is unmerged, and the rebase stays" eval '[ "$rc" -eq 3 ] && has_line UNMERGED=b.txt && in_rebase "$task"'
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve"
+run_in "$task" resolve-continue "$start"
+check "resolve-continue: refused when the rebase is not onto the commit given" eval '[ "$rc" -eq 3 ] && in_rebase "$task"'
+echo "not staged" >> "$task/b.txt" || abort "an unstaged edit"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: refused while a change is not staged, and stages nothing itself" \
+  eval '[ "$rc" -eq 3 ] && has_line UNSTAGED=b.txt && in_rebase "$task" && [ "$(git -C "$task" show :b.txt | tail -n 1)" = line5 ]'
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve again"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: a conflict resolved in place while HEAD is detached ends the rebase, with the task's branch checked out" \
+  eval '[ "$rc" -eq 0 ] && on_branch "$task" task/feat && ! in_rebase "$task" && [ "$(val TIP)" = "$(sha "$task" HEAD)" ] && [ "$(sha "$task" HEAD^)" = "$onto" ] && [ "$(git -C "$task" show HEAD:b.txt | sed -n 3p)" = resolved3 ] && [ "$(val NOTHING_TO_MERGE)" = no ]'
+# A rebase in the task folder that did not start from the task's branch.
+{ git -C "$task" switch -q -c other "$start" && git -C "$task" show "$start:b.txt" | sed 's/^line3$/other3/' > "$tmp/conflict/other.txt" &&
+  cp "$tmp/conflict/other.txt" "$task/b.txt" && git -C "$task" commit -qam other; } || abort "another branch"
+git -C "$task" rebase --merge main > /dev/null 2>&1
+if in_rebase "$task"; then
+  run_in "$task" resolve-continue "$onto"
+  check "resolve-continue: refused for a rebase that did not start from the task's branch" \
+    eval '[ "$rc" -eq 3 ] && said "did not start from task/feat" && in_rebase "$task"'
+else
+  fail "resolve-continue: the rebase of another branch was meant to stop at a conflict"
+fi
+
+# Two commits: the second conflicts too, after a file appeared where it writes.
+new_repo conflicttwo
+make_task
+sed 's/^line3$/task3/' "$repo/b.txt" > "$task/b.txt" || abort "edit"
+task_commit "$start"
+first="$tip"
+{ echo "the task's a" > "$task/src/a.txt" && mkdir -p "$task/config" && echo tracked > "$task/config/local.json" &&
+  git -C "$task" add -f config/local.json; } || abort "second change"
+task_commit "$first"
+{ sed 's/^line3$/base3/' "$repo/b.txt" > "$tmp/conflicttwo/b.txt" && cp "$tmp/conflicttwo/b.txt" "$repo/b.txt" &&
+  echo "the base's a" > "$repo/src/a.txt" && git -C "$repo" commit -qam "the base changes both"; } || abort "base change"
+onto="$(sha "$repo" main)"
+run_in "$task" rebase main "$tip" "$start"
+check "rebase: a task with two commits stops at the first conflict" eval '[ "$rc" -eq 4 ] && has_line CONFLICT=b.txt && [ "$(val STOPPED_AT)" = "$first" ]'
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve"
+# A build writes an ignored file while the conflict is resolved, where the second commit writes.
+mkdir -p "$task/config" && echo "the build's" > "$task/config/local.json" || abort "a file appears"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: a file that appeared during the resolution where the rest of the rebase writes stops it, and the resolution stays" \
+  eval '[ "$rc" -eq 3 ] && has_line IN_THE_WAY=config/local.json && in_rebase "$task" && [ "$(git -C "$task" show :b.txt | sed -n 3p)" = resolved3 ] && [ "$(cat "$task/config/local.json")" = "the build'"'"'s" ]'
+rm -rf "$task/config" || abort "remove the file"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: the second commit's conflict exits 4 and names its file" \
+  eval '[ "$rc" -eq 4 ] && has_line CONFLICT=src/a.txt && ! has_line CONFLICT=b.txt && in_rebase "$task" && detached "$task"'
+
+# Local bytes in a file that the rest of the rebase rewrites.
+new_repo conflictbytes
+{ printf 'crlf.txt text eol=lf\n' > "$repo/.gitattributes" && printf 'one\ntwo\n' > "$repo/crlf.txt" &&
+  git -C "$repo" add -A && git -C "$repo" commit -q -m "a text file"; } || abort "attributes"
+make_task
+sed 's/^line3$/task3/' "$repo/b.txt" > "$task/b.txt" || abort "edit"
+task_commit "$start"
+printf 'one\ntwo\nthree\n' > "$task/crlf.txt" || abort "second change"
+task_commit "$tip"
+sed 's/^line3$/base3/' "$repo/b.txt" > "$tmp/conflictbytes/b.txt" && cp "$tmp/conflictbytes/b.txt" "$repo/b.txt" &&
+  git -C "$repo" commit -qam "the base changes line 3" || abort "base change"
+onto="$(sha "$repo" main)"
+run_in "$task" rebase main "$tip" "$start"
+[ "$rc" -eq 4 ] || abort "the rebase was meant to stop at a conflict: rc=$rc"
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve"
+printf 'one\r\ntwo\r\n' > "$task/crlf.txt" && git -C "$task" add crlf.txt 2>/dev/null || abort "CRLF on disk"
+if [ -z "$(git -C "$task" status --porcelain -- crlf.txt)" ]; then
+  run_in "$task" resolve-continue "$onto"
+  check "resolve-continue: bytes git does not store in a file the rest of the rebase rewrites stop it" \
+    eval '[ "$rc" -eq 3 ] && has_line LOCAL_BYTES=crlf.txt && crlf_in "$task/crlf.txt" && in_rebase "$task"'
+else
+  skip "resolve-continue: bytes git does not store: git shows the file as changed here"
+fi
+
+# A file that the base renamed: the rest of the rebase takes the task's change of the old
+# name to the new one, which no commit to replay changes.
+new_repo conflictrename
+{ printf '*.txt text eol=lf\n' > "$repo/.gitattributes" && printf 'a1\na2\na3\na4\na5\na6\n' > "$repo/notes.txt" &&
+  git -C "$repo" add -A && git -C "$repo" commit -q -m "attributes and notes"; } || abort "attributes"
+make_task
+sed 's/^line3$/task3/' "$repo/b.txt" > "$task/b.txt" || abort "edit"
+task_commit "$start"
+sed 's/^a6$/task6/' "$repo/notes.txt" > "$task/notes.txt" || abort "second change"
+task_commit "$tip"
+{ git -C "$repo" mv notes.txt renamed.txt && sed 's/^line3$/base3/' "$repo/b.txt" > "$tmp/conflictrename/b.txt" &&
+  cp "$tmp/conflictrename/b.txt" "$repo/b.txt" && git -C "$repo" commit -qam "the base renames notes.txt and changes b.txt"; } || abort "base change"
+onto="$(sha "$repo" main)"
+run_in "$task" rebase main "$tip" "$start"
+[ "$rc" -eq 4 ] || abort "the rebase was meant to stop at a conflict: rc=$rc $(tr '\n' ' ' < "$tmp/stderr")"
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve"
+printf 'a1\r\na2\r\na3\r\na4\r\na5\r\na6\r\n' > "$task/renamed.txt" && git -C "$task" add renamed.txt 2>/dev/null || abort "CRLF on disk"
+if [ -z "$(git -C "$task" status --porcelain -- renamed.txt)" ]; then
+  run_in "$task" resolve-continue "$onto"
+  check "resolve-continue: bytes git does not store in a file the base renamed, which the rest of the rebase rewrites, stop it" \
+    eval '[ "$rc" -eq 3 ] && has_line LOCAL_BYTES=renamed.txt && crlf_in "$task/renamed.txt" && in_rebase "$task"'
+else
+  skip "resolve-continue: bytes git does not store in a renamed file: git shows the file as changed here"
+fi
+
+# The rest of the rebase moves a file aside: an ignored file at that name, which appeared
+# during the resolution, stops it.
+new_repo conflictaside
+make_task
+sed 's/^line3$/task3/' "$repo/b.txt" > "$task/b.txt" || abort "edit"
+task_commit "$start"
+mkdir -p "$task/node" && echo child > "$task/node/child" || abort "a folder"
+task_commit "$tip"
+{ sed 's/^line3$/base3/' "$repo/b.txt" > "$tmp/conflictaside/b.txt" && cp "$tmp/conflictaside/b.txt" "$repo/b.txt" &&
+  echo "the base's file" > "$repo/node" && git -C "$repo" add node && git -C "$repo" commit -qam "the base adds node and changes b.txt"; } || abort "base change"
+onto="$(sha "$repo" main)"
+run_in "$task" rebase main "$tip" "$start"
+[ "$rc" -eq 4 ] || abort "the rebase was meant to stop at a conflict: rc=$rc $(tr '\n' ' ' < "$tmp/stderr")"
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve"
+printf 'node~*\n' >> "$repo/.git/info/exclude" && echo only-copy > "$task/node~HEAD" || abort "ignored file"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: an ignored file where the rest of the rebase moves a file aside stops it, and the resolution stays" \
+  eval '[ "$rc" -eq 3 ] && has_line "IN_THE_WAY=node~HEAD" && [ "$(cat "$task/node~HEAD")" = only-copy ] && in_rebase "$task" && [ "$(git -C "$task" show :b.txt | sed -n 3p)" = resolved3 ]'
+rm -f "$task/node~HEAD" && mkdir "$task/node~HEAD" && echo keep > "$task/node~HEAD/keep.txt" || abort "ignored folder"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: an ignored folder where the rest of the rebase moves a file aside stops it, and its file stays" \
+  eval '[ "$rc" -eq 3 ] && has_line "IN_THE_WAY=node~HEAD/keep.txt" && [ "$(cat "$task/node~HEAD/keep.txt")" = keep ] && in_rebase "$task"'
+
+# Another repository appears during the resolution, in a folder above a path that the
+# rest of the rebase writes.
+new_repo conflictnested
+make_task
+sed 's/^line3$/task3/' "$repo/b.txt" > "$task/b.txt" || abort "edit"
+task_commit "$start"
+{ mkdir -p "$task/node_modules/lib" && echo "the task's" > "$task/node_modules/lib/file.txt" &&
+  git -C "$task" add -f node_modules/lib/file.txt; } || abort "second change"
+task_commit "$tip"
+{ sed 's/^line3$/base3/' "$repo/b.txt" > "$tmp/conflictnested/b.txt" && cp "$tmp/conflictnested/b.txt" "$repo/b.txt" &&
+  git -C "$repo" commit -qam "the base changes line 3"; } || abort "base change"
+onto="$(sha "$repo" main)"
+run_in "$task" rebase main "$tip" "$start"
+[ "$rc" -eq 4 ] || abort "the rebase was meant to stop at a conflict: rc=$rc $(tr '\n' ' ' < "$tmp/stderr")"
+printf 'line1\nline2\nresolved3\nline4\nline5\n' > "$task/b.txt" && git -C "$task" add b.txt || abort "resolve"
+{ mkdir -p "$task/node_modules/lib" && git -C "$task/node_modules/lib" init -q . && echo "only copy" > "$task/node_modules/lib/file.txt"; } || abort "another repository"
+run_in "$task" resolve-continue "$onto"
+check "resolve-continue: another repository that appeared above a path the rest of the rebase writes stops it, and the resolution stays" \
+  eval '[ "$rc" -eq 3 ] && has_line OTHER_REPOSITORY=node_modules/lib && [ "$(cat "$task/node_modules/lib/file.txt")" = "only copy" ] && in_rebase "$task" && [ "$(git -C "$task" show :b.txt | sed -n 3p)" = resolved3 ]'
+rm -rf "$task/node_modules" || abort "nothing in the way"
+run_with "$tmp/bin-lswarn" "$task" resolve-continue "$onto"
+check "resolve-continue: a listing from which git passed over a folder it could not open stops it, and the resolution stays" \
+  eval '[ "$rc" -eq 3 ] && said "could not list every file" && in_rebase "$task" && [ "$(git -C "$task" show :b.txt | sed -n 3p)" = resolved3 ]'
+mkdir -p "$task/node_modules/lib" && echo "only copy" > "$task/node_modules/lib/file.txt" || abort "ignored file"
+if chmod 300 "$task/node_modules/lib" 2>/dev/null && [ "$(id -u 2>/dev/null)" != 0 ] && ! ls "$task/node_modules/lib" > /dev/null 2>&1; then
+  run_in "$task" resolve-continue "$onto"
+  chmod 700 "$task/node_modules/lib"
+  check "resolve-continue: a folder that git may enter and not list, where the rest of the rebase writes, stops it" \
+    eval '[ "$rc" -eq 3 ] && said "could not list every file" && [ "$(cat "$task/node_modules/lib/file.txt")" = "only copy" ] && in_rebase "$task"'
+else
+  chmod 700 "$task/node_modules/lib" 2>/dev/null
+  skip "resolve-continue: a folder that git may enter and not list: this system lets the folder be listed anyway"
+fi
 
 # --- safety of this test -------------------------------------------------------------
 # Run from inside another repository when no temp folder can be created, this test must

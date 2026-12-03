@@ -15,8 +15,8 @@ jobs:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     # Stops a run that hangs. The Windows job is the longest by far: the proofs of the
-    # evaluation corpus by shell tests take minutes there.
-    timeout-minutes: 30
+    # evaluation corpus by shell tests, and the cases of worktree.sh, take minutes there.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}
     strategy:
       # One system's failure does not stop the others: each has its own skipped cases.
       fail-fast: false
