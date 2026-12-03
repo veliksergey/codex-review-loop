@@ -2244,10 +2244,15 @@ they install already names the task folder's own log folder.
 ## 7. Phases
 
 Phases 1 to 3 each end with the repository's checks and a review by the loop. They
-are steps of one change, released together as 0.9.0: the maintainer commits when
-phase 3 passes, in one commit with the version and the changelog entry, as the
-release rule of `AGENTS.md` asks. A phase committed on its own follows the same rule
-in its own commit. Phase 2 updates the row of `AGENTS.md`'s checks that counts the
+are steps of one change, released together as 0.9.0. The work is on the branch
+`parallel-tasks`, by the maintainer's decision of 2026-12-01, and
+`docs/PARALLEL_TASKS_STATUS.md` says how far it is. When phase 3 passes, the branch
+reaches `main` in one merge, which carries the version and the changelog entry, as the
+release rule of `AGENTS.md` asks. Phase 1 is built in four parts, each with its own
+review: the foundation of `worktree.sh`, which is `preflight`,
+`create`, `copy-local`, `hash`, `switch`, and the workflow's pin of bash; then
+`commit`, `rebase`, `resolve-continue`, and `copied-files.sh`; then `merge`; then
+`retire` and `purge`. Phase 2 updates the row of `AGENTS.md`'s checks that counts the
 plugin's skills and agents in the same change as the skills and the new agent, so
 that its end-of-phase check can pass. Phase 0 changes nothing in this repository, so
 it ends with its record instead.
