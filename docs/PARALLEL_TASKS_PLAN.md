@@ -2251,8 +2251,10 @@ reaches `main` in one merge, which carries the version and the changelog entry, 
 release rule of `AGENTS.md` asks. Phase 1 is built in four parts, each with its own
 review: the foundation of `worktree.sh`, which is `preflight`,
 `create`, `copy-local`, `hash`, `switch`, and the workflow's pin of bash; then
-`commit`, `rebase`, `resolve-continue`, and `copied-files.sh`; then `merge`; then
-`retire` and `purge`. Phase 2 updates the row of `AGENTS.md`'s checks that counts the
+`commit`, `rebase`, `resolve-continue`, and `copied-files.sh`; then `merge`, in two
+halves with a review each, first the merge as it runs forward, with its lock and its
+journal, then what puts the main folder back and the restart; then `retire` and
+`purge`. Phase 2 updates the row of `AGENTS.md`'s checks that counts the
 plugin's skills and agents in the same change as the skills and the new agent, so
 that its end-of-phase check can pass. Phase 0 changes nothing in this repository, so
 it ends with its record instead.

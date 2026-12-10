@@ -23,9 +23,14 @@ to date when a part ends, and delete it when the feature is released.
   1. The foundation of `worktree.sh`: `preflight`, `create`, `copy-local`, `hash`,
      `switch`, and the workflow's pin of bash. **Done:** reviewed, and the workflow
      passes on it on Linux, macOS, and Windows.
-  2. `commit`, `rebase`, `resolve-continue`, and `copied-files.sh`. **Reviewed;** a run
-     of the workflow comes next.
-  3. `merge`, with its lock, its journal, and its recovery. Not started.
+  2. `commit`, `rebase`, `resolve-continue`, and `copied-files.sh`. **Done:** reviewed,
+     and the workflow passes on it on Linux, macOS, and Windows.
+  3. `merge`, in two halves with a review each, by the maintainer's decision of
+     2026-12-04:
+     - 3a, the merge as it runs forward, with its lock and its journal. **Built and
+       reviewed;** a run of the workflow comes next.
+     - 3b, what puts the main folder back after a merge that stopped, and the restart.
+       Not started.
   4. `retire` and `purge`. Not started.
 - **The plan's phases 2 and 3** are not started.
 
@@ -351,19 +356,219 @@ error, as in part 1.
   cases of a folder that git may enter and not list need a folder of mode 300, which
   Windows does not give, so they are skipped there; a stand-in git that gives git's
   warning runs the same check on every system.
-- **Not checked yet:** the workflow has not run on part 2, so bash 3.2 on macOS, the
-  real symbolic links of Linux and macOS (the cases of `copied-files.sh` ran with
-  junctions here), and the cases of mode 300 have not run. The commands were run with
-  git 2.56 only; `rebase` and `resolve-continue` refuse a git older than 2.38, which was
-  not tried.
+- **The workflow** passes on 8fd1626: on Linux, on macOS under bash 3.2.57, and on
+  Windows. There the cases of mode 300 ran on Linux and macOS, the cases of links in
+  `copied-files.sh` ran with real symbolic links, and the cases of a file system that
+  ignores case ran on macOS and Windows.
+- **Not checked anywhere:** the commands ran with git 2.56 only; `rebase` and
+  `resolve-continue` refuse a git older than 2.38, which was not tried.
+
+## Part 3a
+
+### What exists
+
+| File | What it is |
+|---|---|
+| `plugins/codex-review-loop/skills/task/worktree.sh` | The command `merge`, beside the others; what a command says about the merge lock; the lock's removal with a merge's journal; and in `rebase`, no replay when the base's tip holds the task's change. |
+| `tests/worktree.test.sh` | The cases of `merge`, after part 2's, and part 1's case of a switch's lock left behind, which now expects the command to remove it. |
+| `AGENTS.md` | The row of the task skill, and, among the safety guarantees, the move of a base branch by `merge` as a second exception to "nothing in this plugin commits". |
+| `docs/PARALLEL_TASKS_PLAN.md`, section 7 | Says that `merge` is built in two halves. |
+
+### The acceptance criteria
+
+The maintainer approved these on 2026-12-04, with the words "go with your
+recommendations" to the proposal that held them and its eight decisions (below).
+
+| Command | Runs in | Arguments |
+|---|---|---|
+| `worktree.sh merge` | the main folder | `<task-folder> <base-branch> <task-commit> <accepted-base> <copied-list>` |
+
+`<task-commit>` is the task's recorded tip, and `<copied-list>` the list that
+`copy-local` wrote. Steps 6a to 6d are those of the plan's 4.7, step 6.
+
+1. Exit codes 0 merged, 2 usage, 3 refused or stopped before the base moved with
+   nothing of the merge left in the main folder, and 5 stopped with the merge lock and
+   its journal kept, or an unexpected failure.
+2. Before it takes the lock, `merge` refuses, changing nothing: outside the main folder;
+   for a folder that is not a task's own or not on its branch; for a task folder with
+   uncommitted changes or untracked files; when the task's branch is not at
+   `<task-commit>` (rule 2); when `<task-commit>` does not descend from
+   `<accepted-base>`, or equals it.
+3. Before it takes the lock, it refuses a change that touches a submodule entry.
+4. Before it takes the lock, it refuses when a commit of the range adds, changes, or
+   deletes a file on the copied-files list, also when a later commit deletes it again
+   (rule 8), and names the file and the commit.
+5. It holds the merge lock that `switch` takes, which names the task's branch and the
+   operation `merge`.
+6. Under the lock it refuses a base that is not the accepted base (rule 3):
+   `BASE_MOVED=forward` for a tip that descends from it, `BASE_MOVED=other` otherwise.
+   Of two merges started at the same moment, the second waits, then refuses with
+   `forward`.
+7. Under the lock it refuses a main folder that is not on the base, one with a merge,
+   cherry-pick, revert, rebase, `git am`, or bisect in progress (a pending
+   `git merge --no-commit` among them), and one with an unmerged entry.
+8. Before it writes, it refuses and names the path for a staged change, an unstaged
+   change (an edit or a deletion), or bytes that differ from what git writes out while
+   git status shows nothing, at a path the change touches.
+9. Before it writes, it refuses and names the path for an untracked or ignored file at
+   or below a path the change adds, or where the change needs a folder; for a link, a
+   junction, a mount point, or another repository above a path the change touches; and
+   for a sparse checkout.
+10. Before each step runs, it records it in a journal in the lock's folder, with the
+    task's branch, the base, and the two commits; at 6a it records the index there.
+11. It updates the main folder with `git read-tree -m -u`, checks each path against the
+    task's commit and that the main folder is still on the base, and only then moves
+    the base with `git update-ref --no-deref`, from the accepted base.
+12. It merges a file that becomes a folder, a folder that becomes a file, and, where
+    `core.symlinks` is false, a link the task adds.
+13. After the move it checks the base, the entries of the paths the change touches, and
+    every other entry as 6a recorded it: the user's staged and unstaged changes to
+    other files are kept, and count as kept.
+14. A base that becomes a symbolic ref to another branch before the move is moved
+    itself; the other branch stays.
+15. An update that git refuses before it writes exits 3, once the index and the paths
+    are found as 6a recorded them. At `index.lock` it retries once after a second, then
+    names the file and the command to remove it, and never removes it.
+16. When the compare-and-swap refuses and the base's new tip holds the task's version of
+    every path, it leaves the files, releases the lock, and exits 3 with
+    `CHANGE_IN_BASE=yes`; the task's rebase then finds nothing to merge.
+17. Until 3b, every other stop after the update began keeps the lock and the journal,
+    names what it found, and exits 5, putting nothing back; a signal too.
+18. A command that finds the merge lock reports by the journal: a merge step from 6b on
+    begun and not ended, no command to remove the lock; a holder that runs, a switch's
+    among them, a wait and no command; a holder that has ended with no such step open,
+    the lock left behind and the command; a holder that cannot be told to run or not,
+    no command.
+19. `tests/worktree.test.sh` holds one case for each case of the plan's section 8 that
+    3a covers, and each case of a merge stopped after the update checks that what
+    existed only in the main folder is still there.
+20. The workflow passes on Linux, on macOS under bash 3.2, and on Windows.
+21. Nothing changes for users.
+22. `AGENTS.md` names the command and the second exception, and the documented checks
+    pass.
+
+Out of scope for 3a, and 3b's: the copies of the files' bytes at 6a; the way back
+after a compare-and-swap that refuses; putting back what a failed update or a failed
+way back wrote (the plan's decision D16); and the restart, after a crash inside the
+update or between the update and the move, after a file that git could not delete,
+and at an `index.lock`. Phase 2's: the merge policy read again from the base's
+instruction files, the count of returns to the rebase, the status file's record, the
+merge question, and the report's note that no `post-merge` hook runs.
+
+### What the command does, where the plan leaves it open
+
+- **The eight decisions approved with the criteria.**
+  - Part 3 in two halves, each with its own review: putting files back is where a
+    mistake loses the user's files.
+  - `merge` runs in the main folder and takes what it checks as arguments, as part 2's
+    commands do.
+  - The journal lives in the merge lock's folder, beside `holder`, and `merge` writes it.
+    The plan's 4.8 has the task's status file record steps 6a to 6d. In the lock's
+    folder, the status file keeps one writer, a command that finds the lock reads the
+    journal beside its holder, and the lock and its journal are kept and removed
+    together, as step 7 asks.
+  - Until 3b, a stop after the update began keeps the lock and puts nothing back.
+  - The check that the main folder is on the base reads `HEAD` as git shows it,
+    following every symbolic ref, so a base that is a symbolic ref when the merge
+    starts is refused. Reading one level only needs `git symbolic-ref --no-recurse`,
+    which came with git 2.39. The move keeps `--no-deref`, for a base that becomes a
+    symbolic ref later.
+  - The command to remove a lock is named only when its holder is known to have ended
+    and no merge step from 6b on is open. Part 1's case of a switch's lock left behind
+    changed with it.
+  - The tests make interruptions with a stand-in git around `read-tree`, `update-ref`,
+    and `status`; on Linux and macOS an update also fails halfway for real, at a folder
+    made read-only.
+  - The safety sentence of `AGENTS.md` names the move of a base branch by `merge`; the
+    wording of the plan's section 5 waits for phase 3.
+- **The journal** is a file `journal` in the lock's folder: lines `branch:`, `base:`,
+  `accepted:`, and `commit:`, then `step: 6a` to `step: 6d`, each written before its
+  step, and `end: exit <code>` when the lock is removed. A step from 6b on with no end
+  line after it is open. Step 6a also writes `index-6a`, the main folder's index as
+  `git ls-files --stage -z` lists it; a check of the index that fails after the update
+  leaves `index-found` beside it. The lock is removed with these, the end line first.
+- **What `merge` prints.** Refusals before the update: `UNCOMMITTED`, `UNTRACKED`, and
+  `TIP` for the task folder; `SUBMODULE`; `COPIED_IN_COMMIT=<commit> <path>`;
+  `BASE_MOVED` and `BASE_SHA`; for the paths, `STAGED` (also an entry at a path the
+  change adds, as `git add -N` makes), `UNSTAGED` (also an edit that the
+  assume-unchanged flag hides), `LOCAL_BYTES`, `IN_THE_WAY`, `THROUGH_LINK`,
+  `MOUNT_POINT`, `OTHER_REPOSITORY`, and `LINE_BREAK`; and `INDEX_LOCK`. Stops after the
+  update began: `NOT_AS_BEFORE` and `INDEX_CHANGED` after a failed update; `NOT_UPDATED`,
+  `NOT_DELETED`, `INDEX_DIFFERS`, and `BRANCH` before the move; `BASE_SHA` and
+  `CHANGE_IN_BASE` after a refused move; and `LOCK`, the lock that stays. Done:
+  `MERGED`, `BASE`, `FROM`, `HEAD_SHA`, and a `KEPT` line for each of the user's own
+  changes that git status shows afterwards.
+- **What it checks beyond the plan's words.** The task folder has no operation in
+  progress. A tracked `.gitattributes` with an unstaged change stops the merge at step
+  6a (`UNSTAGED`), also one the change does not touch: git writes the files with the
+  attributes of the index, and the checks read the ones on disk, so such a merge would
+  otherwise stop after the update and keep the lock (observed with git 2.56 for a file
+  the task adds). Step 6a records what stands at a path the change adds, so that the
+  look after a refused update finds it as it was: where the file system ignores case, a
+  path the task renames by case alone already names the file it renames. A deleted path
+  counts as gone when a folder with files the task tracks
+  stands there, or, where the file system ignores case, the file under the name the
+  task gives it; a path behind a link of the task's is not looked at. The index is
+  compared with what step 6b makes before the move too, not only after it. A path that
+  the skip-worktree flag left out of the main folder counts as nothing to lose, as in
+  `switch`. A task whose commit changes no path merges as the move of the base alone.
+- **`rebase`, after a merge that found its change in the base:** when the base's tip
+  holds the task's version of every path the task changed since its accepted base, the
+  comparison that the plan's step 5 makes before it calls a change already in the base,
+  `rebase` replays nothing: it runs `git rebase --onto <base tip> <task tip>`, which
+  moves the branch to the base's tip, and reports `NOTHING_TO_MERGE=yes`. Replaying
+  each commit of a task whose two commits change one line conflicted there, where
+  criterion 16 asks for nothing to merge. Rule 4's checks then cover what that move
+  writes, the paths that differ between the two tips; the paths of the task's own
+  commits are checked only for a rebase that replays them, so that a file an earlier
+  commit tracked, and a later one ignores, does not stop a rebase that never writes it.
+  A task that changes no path in all, as one whose second commit undoes its first, has
+  nothing to merge: its rebase replays nothing either, as the merge's own comparison
+  counts it.
+- **What a lock's report prints**, beside part 1's keys: `LOCK_STEP` (the last step of
+  the journal, `ended`, or empty), `LOCK_OPEN`, and `LOCK_LEFT_BEHIND` (`yes`, `no`, or
+  `unknown`). The lock that `copy-local` holds beside its list has no journal, so its
+  report names the command once its holder has ended, too.
+- **git:** `merge` needs git 2.36, as `copy-local` does.
+
+### What is checked, and what is not
+
+- **The review:** the review loop ran on the uncommitted changes on 2026-12-04, six
+  rounds, until a round found nothing to fix. What it found: the merge's list of the
+  paths it changes, which the look for untracked files wrote over, so that the check
+  for a change in the base compared only the added paths; a path that the task renames
+  by case alone where the file system ignores case, which made a refused update look
+  like a change; a case of a stop after the update that did not check the user's own
+  files; and three cases where the task's rebase after a change found in the base did
+  not report nothing to merge: a task of two commits that change one line, a task
+  whose earlier commit tracked a file that a later one ignores, and a task whose second
+  commit undoes its first. Each fix has a case of the test file that fails without it.
+  No finding was rejected.
+- **The tests** hold 78 cases of `merge`. On Windows 76 pass, and two skip: the folder
+  made read-only and the mount point, which run on Linux and macOS. A merge with a
+  real symbolic link above a changed path ran here too, by hand. Copies of the script
+  with a guard taken out failed the cases that cover it, for five guards: the staged
+  check, `--no-deref`, the check for a change in the base, the look after a failed
+  update, and the refusal of a `.gitattributes` with an unstaged change.
+- **Not checked yet:** the workflow on part 3a: bash 3.2 on macOS, the real symbolic
+  links of Linux and macOS, the read-only folder, and the mount point.
 
 ## What comes next, in this order
 
-1. **Finish part 2:** a run of the workflow on the three systems, above all for bash
-   3.2, the real links of Linux and macOS, and the cases of mode 300. The Windows job
-   may now take 45 minutes, the others 30: note how long it takes with part 2's cases.
-2. **Part 3:** `merge`, as step 6 and step 7 of the plan's 4.7 describe it, with the
-   cases of section 8 under "Merge".
+1. **Part 3a:** a run of the workflow on the three systems.
+2. **Part 3b:** what puts the main folder back, and the restart, as step 6 of the
+   plan's 4.7 describes them, with the cases of section 8 under "Merge" that 3a left:
+   the way back after a compare-and-swap that refuses (after a write to an updated file,
+   after an ignored file written into a folder that the task made of a file, after a
+   reset from the main folder or from another worktree); a way back cut short, with a
+   staged change of the user's, and with a file the user staged and edited again; a
+   way back that git reports as done while a file is still there; putting back a
+   `.gitattributes` from its copy; a file that became a folder and a folder that became
+   a file, put back in the order that works; an update that fails halfway, put back on
+   Linux and macOS at a read-only folder and on Windows at a held file; a crash between
+   the update and the move, and one inside the update, found by a restart; a user's
+   edit, and bytes a filter maps to the task's version, after such a crash; and an
+   `index.lock` at a restart.
 3. **Part 4:** `retire` and `purge`, as step 8 describes them, with the cases under
    "Retire" and "Purge".
 4. **The plan's phase 2**, then **phase 3**, which ends with the merge to `main` as
@@ -371,14 +576,13 @@ error, as in part 1.
 
 ## Open items for later parts
 
-- **Part 3:** `merge` refuses a range of which any commit holds a copied file (rule 8);
-  `copied-files.sh` shows how to look for one in every commit of a range.
-- **Part 3:** the merge takes the same lock as `switch`, and the same look at the
-  folders above a path, for links and mount points. What a command says about a lock
-  that was left behind needs the journal of a merge; part 1 names no command to
-  remove a lock. What the review of part 1 found in `switch` applies to the merge's
-  update of the main folder's files as well: a filter that must run and fails after
-  git wrote some paths, a file that git could not delete, and a sparse checkout.
+- **Part 3b:** a stop after the update began keeps the lock with the journal open, and
+  until 3b no command recovers it: the lock's report names no command to remove it.
+  3b's restart starts from the journal and `index-6a` in the lock's folder. The
+  messages of such a stop say "nothing is put back"; 3b changes them.
+- **Part 3b:** a `.gitattributes` that the change itself touches is written by step 6b
+  like any other file; putting files back must take the attributes on disk into
+  account, as the plan's paragraph on decision D16 says.
 - **`switch` and sparse checkouts:** `switch` refuses a main folder with a sparse
   checkout. To refuse only rules that changed and are not applied yet, it would need
   `git sparse-checkout check-rules`, which came with git 2.41, over every entry of the
@@ -402,7 +606,12 @@ error, as in part 1.
   checks after `git switch`. Nor what part 2 added: the arguments and outputs of its
   commands, exit code 4, the flags of the rebase in place of `--no-update-refs`, the
   copy of the index that keeps its time, and the paths that git's merge writes for each
-  pick, which rule 4's wording misses where the base renamed a file or a folder.
+  pick, which rule 4's wording misses where the base renamed a file or a folder. Nor
+  what part 3a added: the journal in the lock's folder in place of the status file's
+  record of steps 6a to 6d (4.8), the arguments and outputs of `merge`, the refusal of
+  a `.gitattributes` with an unstaged change, the check of the index before the move,
+  the command to remove a lock left behind, and the rebase that replays nothing when
+  the base already holds the task's change, which step 5 assumes of every rebase.
 
 ## Open items outside this feature
 
