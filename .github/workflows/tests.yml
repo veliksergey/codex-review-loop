@@ -15,13 +15,18 @@ jobs:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     # Stops a run that hangs. The Windows job is the longest by far: the proofs of the
-    # evaluation corpus by shell tests take minutes there.
-    timeout-minutes: 30
+    # evaluation corpus by shell tests, and the cases of worktree.sh, take minutes there.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}
     strategy:
       # One system's failure does not stop the others: each has its own skipped cases.
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          # macOS comes with bash 3.2, the oldest bash the scripts must work in. With
+          # /bin first on PATH, every bash the tests start is that one.
+          - os: macos-latest
+            bash_dir: /bin
     defaults:
       run:
         # On Windows this is the bash of Git for Windows.
@@ -34,11 +39,21 @@ jobs:
           # The whole history: the evaluation corpus builds some cases from earlier commits.
           fetch-depth: 0
       - name: Tools on this system
+        env:
+          BASH_DIR: ${{ matrix.bash_dir }}
         run: |
-          echo "bash $BASH_VERSION"
+          if [ -n "$BASH_DIR" ]; then PATH="$BASH_DIR:$PATH"; export PATH; fi
+          # The bash that the tests will run under, not the one that runs this step.
+          command -v bash
+          bash --version | head -n 1
           git --version
       - name: Tests
         env:
           # Also the proofs of the evaluation corpus that take minutes on Windows.
           EVAL_CORPUS_SLOW: "1"
-        run: bash tests/run-all.sh
+          BASH_DIR: ${{ matrix.bash_dir }}
+        run: |
+          # The runner, each test file, and each script under test start with a bare
+          # "bash", so all of them take the pinned one.
+          if [ -n "$BASH_DIR" ]; then PATH="$BASH_DIR:$PATH"; export PATH; fi
+          bash tests/run-all.sh
