@@ -2,8 +2,9 @@
 # Git steps for a task that runs in a folder of its own beside the main folder. Each
 # command prints KEY=value lines on stdout and explanations on stderr.
 # Exit codes: 0 done, 2 usage error, 3 refused (nothing changed, or nothing of a merge
-# left to undo), 4 a rebase stopped at a conflict and stays as git left it, 5 git error
-# or other unexpected failure (state may need a look; a merge's lock may stay).
+# left to undo, its files put back), 4 a rebase stopped at a conflict and stays as git
+# left it, 5 git error or other unexpected failure (state may need a look; a merge's lock
+# may stay, for merge-resume).
 set -euo pipefail
 
 usage() {
@@ -17,6 +18,7 @@ usage: worktree.sh preflight
        worktree.sh rebase <base-branch> <expected-tip> <accepted-base>
        worktree.sh resolve-continue <onto-commit>
        worktree.sh merge <task-folder> <base-branch> <task-commit> <accepted-base> <copied-list>
+       worktree.sh merge-resume [finish|back] [--holder-ended]
 hash, commit, rebase, and resolve-continue run inside the task folder; the others in the
 main folder.
 EOF
@@ -44,7 +46,7 @@ unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PA
 # stays with its journal ($merge_open). A failure that set -e stops on exits with that
 # command's own code, which could read as 2 or 3, so every exit that did not come
 # through die or usage is reported as 5, the code for "take a look".
-scratch="" intended="" lock_held="" list_tmp="" merge_open="" unchanged="nothing changed"
+scratch="" intended="" lock_held="" merge_dir="" list_tmp="" merge_open="" unchanged="nothing changed"
 on_exit() {
   local rc=$? left="$lock_held"
   [ -z "$scratch" ] || rm -rf -- "$scratch" || true
@@ -55,7 +57,7 @@ on_exit() {
   fi
   if [ -n "$left" ] && [ -n "$merge_open" ]; then
     printf 'LOCK=%s\n' "$left"
-    printf 'worktree.sh: the merge stopped after it began to change the main folder, and put nothing back: its lock stays, with the journal of its steps, in %s\n' "$left" >&2
+    printf 'worktree.sh: the merge stopped after it began to change the main folder: its lock stays, with the journal of its steps, in %s. Go on with it in the main folder with: worktree.sh merge-resume\n' "$left" >&2
     rc=5
   elif [ -n "$left" ] && ! release_lock "$rc"; then
     # A lock that stays blocks the next command, so this run does not count as done.
@@ -392,22 +394,24 @@ report_lock() {
   if [ "$alive" = yes ]; then
     die 3 "another command holds the lock ($who) and still runs. Nothing was changed here; run this again once it has ended"
   elif [ "$open" = yes ]; then
-    die 3 "the lock's journal shows step $step of the merge of ${holder:-a task} begun and not ended: the main folder may be half updated, and the lock stays until that merge is put right. Go on with that task; do not remove the lock. Nothing was changed here"
+    die 3 "the lock's journal shows step $step of the merge of ${holder:-a task} begun and not ended: the main folder may be half updated, and the lock stays until that merge is put right. Go on with that merge in the main folder with: worktree.sh merge-resume; do not remove the lock. Nothing was changed here"
   elif [ "$left" = yes ]; then
     die 3 "the lock was left behind: its holder ($who) has ended, and no step of a merge is open. Nothing was changed here. Once no task command runs in this repository, remove the lock with: rm -r -- $(quoted "$dir")"
   fi
   die 3 "another command holds the lock ($who), and whether its process still runs cannot be told. Nothing was changed here, and the lock stays"
 }
 
-# release_lock <exit code>: removes the lock this run holds, with a merge's journal and
-# records, after the journal has recorded the end. When the folder cannot be removed, its
-# holder file is put back, so that what stays still names its holder.
+# release_lock <exit code>: removes the lock this run holds, with a merge's journal,
+# records, and copies, after the journal has recorded the end. When the folder cannot be
+# removed, its holder file is put back, so that what stays still names its holder.
 release_lock() {
   local dir="$lock_held" record
   lock_held=""
   record="$(cat "$dir/holder" 2>/dev/null)" || record=""
   if [ -f "$dir/journal" ]; then printf 'end: exit %s\n' "$1" >> "$dir/journal" 2>/dev/null || true; fi
-  if rm -f -- "$dir/index-6a" "$dir/index-found" "$dir/journal" "$dir/holder" && rmdir -- "$dir"; then return 0; fi
+  if rm -rf -- "$dir/copies" "$dir"/resume-of-* "$dir"/claim-new.* &&
+    rm -f -- "$dir/index-6a" "$dir/index-found" "$dir/differs" "$dir/kinds" "$dir/absent" "$dir/attrs-6a" "$dir/holder.new" \
+      "$dir/journal" "$dir/holder" && rmdir -- "$dir"; then return 0; fi
   [ -z "$record" ] || printf '%s\n' "$record" > "$dir/holder" 2>/dev/null || true
   return 1
 }
@@ -1704,7 +1708,7 @@ expect_index() {
       printf '%s %s\t%s\0' "$new_mode" "$new_blob" "$path" >> "$scratch/apply"
     fi
   done < "$scratch/differs"
-  { GIT_INDEX_FILE="$scratch/expected-index" git -C "$top" update-index -z --index-info < "$lock_held/index-6a" &&
+  { GIT_INDEX_FILE="$scratch/expected-index" git -C "$top" update-index -z --index-info < "$merge_dir/index-6a" &&
     GIT_INDEX_FILE="$scratch/expected-index" git -C "$top" update-index -z --index-info < "$scratch/apply" &&
     GIT_INDEX_FILE="$scratch/expected-index" git -C "$top" ls-files -s -z > "$scratch/index-expected"; } \
     || die 5 "cannot work out the index that the merge makes; $unchanged"
@@ -1736,7 +1740,7 @@ found_at() {
 # found them. It prints NOT_AS_BEFORE for each path that is not, and INDEX_CHANGED.
 merge_as_before() {
   local meta path old_mode new_mode old_blob new_blob status kind same=yes
-  if ! index_is "$lock_held/index-6a"; then
+  if ! index_is "$merge_dir/index-6a"; then
     printf 'INDEX_CHANGED=yes\n'
     same=no
   fi
@@ -1770,7 +1774,7 @@ merge_as_before() {
 # file of the task's version, by type, mode, and bytes, and no file where the task
 # deletes one. It prints NOT_UPDATED or NOT_DELETED for each path that is not.
 merge_as_task() {
-  local meta path old_mode new_mode old_blob new_blob status behind tracked same=yes
+  local meta path old_mode new_mode old_blob new_blob status same=yes
   while IFS= read -r -d '' meta; do
     IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
     read -r old_mode new_mode old_blob new_blob status <<< "$meta"
@@ -1779,27 +1783,30 @@ merge_as_task() {
         stop_at NOT_UPDATED "$path"
         same=no
       fi
-      continue
-    fi
-    { [ -e "$top/$path" ] || [ -L "$top/$path" ]; } || continue
-    # Behind a link of the task's that took a folder's place, the path is not the file
-    # that was deleted: git writes such a link only once the folder is gone.
-    behind=""
-    up "$path"
-    while [ "$parent" != . ]; do
-      if [ -L "$top/$parent" ] && is_entry "$parent"; then behind=yes; break; fi
-      up "$parent"
-    done
-    [ -z "$behind" ] || continue
-    # A folder with files the task tracks below it, where a file became a folder, or,
-    # where the file system ignores case, the file under the name the task gives it.
-    tracked="$(git -C "$top" ls-files -- "$magic$path")" || die 5 "cannot list the main folder's index; $unchanged"
-    if [ -z "$tracked" ]; then
+    elif ! deleted_ok "$path"; then
       stop_at NOT_DELETED "$path"
       same=no
     fi
   done < "$scratch/differs"
   [ "$same" = yes ]
+}
+
+# deleted_ok <path>: true when a path the task deletes holds no file of its own in the main
+# folder, whose index holds the task's entries.
+deleted_ok() {
+  local tracked
+  { [ -e "$top/$1" ] || [ -L "$top/$1" ]; } || return 0
+  # Behind a link of the task's that took a folder's place, the path is not the file
+  # that was deleted: git writes such a link only once the folder is gone.
+  up "$1"
+  while [ "$parent" != . ]; do
+    if [ -L "$top/$parent" ] && is_entry "$parent"; then return 0; fi
+    up "$parent"
+  done
+  # A folder with files the task tracks below it, where a file became a folder, or,
+  # where the file system ignores case, the file under the name the task gives it.
+  tracked="$(git -C "$top" ls-files -- "$magic$1")" || die 5 "cannot list the main folder's index; $unchanged"
+  [ -n "$tracked" ]
 }
 
 # change_in <commit>: true when <commit> holds the task's version of each path the merge
@@ -1811,10 +1818,588 @@ change_in() {
   [ ! -s "$scratch/still" ]
 }
 
+# --- putting the main folder back (4.7, step 6; D16) ------------------------------------
+# Step 6a records in the lock's folder: differs, the paths the merge changes; kinds, what
+# it found at each, a line each (for a path of the accepted base "compared file <hash>" or
+# "compared link <hash>", else what found_at says, or none for a file a sparse checkout
+# left out); absent, the folders that were not there; index-6a; and copies/<n>, the bytes
+# of the n-th path, or a link's text.
+
+# keep_record: writes that record, with a copy of each path that the accepted base has,
+# whose hash is checked against the file's.
+keep_record() {
+  local meta path kind n=0 text hash
+  { mkdir -- "$merge_dir/copies" && cp -- "$scratch/differs" "$merge_dir/differs" &&
+    cp -- "$scratch/kinds" "$merge_dir/kinds" && cp -- "$scratch/absent" "$merge_dir/absent"; } \
+    || die 5 "cannot keep the record of the main folder in the lock's folder; nothing changed"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; nothing changed"
+    IFS= read -r kind <&3 || die 5 "cannot read what step 6a found; nothing changed"
+    n=$((n + 1))
+    case "$kind" in
+      "compared link "*)
+        text="$(readlink -n "$top/$path" && printf x)" || die 5 "cannot read the link $(one_line "$path"); nothing changed"
+        printf '%s' "${text%x}" > "$merge_dir/copies/$n" || die 5 "cannot keep a copy of $(one_line "$path"); nothing changed"
+        ;;
+      "compared file "*)
+        cp -- "$top/$path" "$merge_dir/copies/$n" || die 5 "cannot keep a copy of $(one_line "$path"); nothing changed"
+        ;;
+      *) continue ;;
+    esac
+    hash="$(git -C "$top" hash-object --no-filters --stdin < "$merge_dir/copies/$n")" \
+      || die 5 "cannot hash the copy of $(one_line "$path"); nothing changed"
+    [ "$hash" = "${kind##* }" ] || die 5 "the copy of $(one_line "$path") is not the file step 6a found, which changed meanwhile; nothing changed"
+  done < "$scratch/differs" 3< "$scratch/kinds"
+  attributes_env "$merge_dir/attrs-6a"
+}
+
+# mode_is <mode> <path>: true when the executable bit of the file is as <mode> has it,
+# where git records that bit here.
+mode_is() {
+  [ "$core_filemode" != false ] || return 0
+  case "$1" in
+    100755) [ -x "$top/$2" ] ;;
+    100644) [ ! -x "$top/$2" ] ;;
+    *) return 0 ;;
+  esac
+}
+
+# as_found <path> <old mode> <kind>: true when the path is what step 6a found there.
+as_found() {
+  case "$3" in
+    none) [ ! -e "$top/$1" ] && [ ! -L "$top/$1" ] ;;
+    "compared "*) found_at "$1" && [ "compared $found_kind" = "$3" ] && mode_is "$2" "$1" ;;
+    *) found_at "$1" && [ "$found_kind" = "$3" ] ;;
+  esac
+}
+
+# state_of <file>: sets $state to none, other, "file" with the hash of the bytes, or
+# "link" with the hash of the link's text and that of the bytes it leads to, or none.
+state_of() {
+  local text
+  if [ -L "$1" ]; then
+    text="$(readlink -n "$1" && printf x)" || die 5 "cannot read the link $(one_line "$1"); $unchanged"
+    state="$(printf '%s' "${text%x}" | git hash-object --stdin)" || die 5 "cannot hash the link $(one_line "$1"); $unchanged"
+    # Git reads such a file through its link.
+    if [ -f "$1" ]; then
+      state="link $state $(git -C "$top" hash-object --no-filters -- "$1")" || die 5 "cannot hash what the link $(one_line "$1") leads to; $unchanged"
+    else
+      state="link $state none"
+    fi
+  elif [ -f "$1" ]; then
+    state="$(git -C "$top" hash-object --no-filters -- "$1")" || die 5 "cannot hash $(one_line "$1"); $unchanged"
+    state="file $state"
+  elif [ -e "$1" ]; then
+    state=other
+  else
+    state=none
+  fi
+}
+
+# system_attributes <file>: appends what the system's attributes file sets for each path
+# the merge changes, as git reads it in an empty repository of this run's own: git var
+# finds that file only from git 2.42 on.
+system_attributes() {
+  local probe="$scratch/attributes-probe" icase=false
+  [ "$magic" = ":(top,literal)" ] || icase=true
+  (
+    unset $(git rev-parse --local-env-vars)
+    { [ -d "$probe/.git" ] || git init -q --template= "$probe" > /dev/null; } &&
+      git -C "$probe" -c core.attributesFile="$scratch/attributes-none" -c core.ignorecase="$icase" \
+        check-attr --stdin -z -a < "$scratch/attr-paths"
+  ) >> "$1" || die 5 "cannot read what the system's attributes file sets; $unchanged"
+}
+
+# attributes_env <file>: writes what decides how git writes out the paths the merge
+# changes, apart from the .gitattributes files it changes: the .gitattributes of each
+# folder above such a path, ignored or not, info/attributes, and the global attributes
+# file, each by its bytes, what the system's attributes file sets for each path, and the
+# settings of line endings, filters, and attributes.
+attributes_env() {
+  local meta path p skip state where rest file seen="//"
+  : > "$scratch/touched-attrs"
+  : > "$scratch/attr-paths"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    printf '%s\0' "$path" >> "$scratch/attr-paths"
+    ! is_attributes "$path" || printf '%s\0' "$path" >> "$scratch/touched-attrs"
+  done < "$scratch/differs"
+  : > "$1" || die 5 "cannot write in the temporary folder; $unchanged"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    rest="$path"
+    while :; do
+      case "$rest" in
+        */*) rest="${rest%/*}"; file="$rest/.gitattributes" ;;
+        *) rest=""; file=.gitattributes ;;
+      esac
+      case "$seen" in
+        *"//$file//"*) ;;
+        *)
+          seen="$seen$file//"
+          skip=no
+          while IFS= read -r -d '' p; do [ "$p" != "$file" ] || skip=yes; done < "$scratch/touched-attrs"
+          if [ "$skip" = no ]; then
+            state_of "$top/$file"
+            printf 'attributes %s\0%s\0' "$state" "$file" >> "$1"
+          fi
+          ;;
+      esac
+      [ -n "$rest" ] || break
+    done
+  done < "$scratch/differs"
+  where="$(git -C "$top" rev-parse --path-format=absolute --git-path info/attributes)" \
+    || die 5 "cannot find the main folder's info/attributes; $unchanged"
+  state_of "$where"
+  printf 'info %s\0' "$state" >> "$1"
+  where="$(git -C "$top" config --path --get core.attributesFile)" || where="${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes"
+  state_of "$where"
+  printf 'global %s\0' "$state" >> "$1"
+  printf 'system\0' >> "$1"
+  system_attributes "$1"
+  git -C "$top" config -z --get-regexp '^(core\.(autocrlf|eol|attributesfile|checkroundtripencoding)|filter\..*|attr\..*)$' >> "$1" || true
+}
+
+# attributes_told: sets $attrs_told to yes when each .gitattributes file the change
+# touches is on disk as the task's commit has it. Step 6b writes with the task's
+# attributes, and the look at a file reads the ones on disk (observed with git 2.56).
+attributes_told() {
+  local meta path old_mode new_mode old_blob new_blob status
+  attrs_told=yes
+  # The rest of what decides how git writes files out is as step 6a recorded it.
+  attributes_env "$scratch/attrs-now"
+  cmp -s -- "$merge_dir/attrs-6a" "$scratch/attrs-now" || attrs_told=no
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    is_attributes "$path" || continue
+    if [ "$new_mode" = 000000 ]; then
+      { [ ! -e "$top/$path" ] && [ ! -L "$top/$path" ]; } || attrs_told=no
+    else
+      is_git_output "$new_mode" "$new_blob" "$path" || attrs_told=no
+    fi
+  done < "$scratch/differs"
+}
+# is_attributes <path>: true for a .gitattributes file, in any case of its letters, where
+# a file system that ignores case would read it.
+is_attributes() {
+  case "/$1" in
+    */.[gG][iI][tT][aA][tT][tT][rR][iI][bB][uU][tT][eE][sS]) return 0 ;;
+  esac
+  return 1
+}
+
+# is_task <new mode> <new blob> <path>: true when the path holds what step 6b writes for
+# the task's version, as far as the attributes on disk let that be told; a link has none.
+is_task() {
+  [ "$1" != 000000 ] || return 1
+  [ "$attrs_told" = yes ] || [ "$1" = 120000 ] || return 1
+  is_git_output "$1" "$2" "$3"
+}
+
+# safe_parents <path>: true when each folder above it that is there is a folder of the
+# main folder's own: no link, junction, mount point, or other repository, which a write
+# would go through, and no name with a line break, which the list of mount points cannot
+# hold.
+safe_parents() {
+  local folder="$1" there
+  while :; do
+    case "$folder" in
+      */*) folder="${folder%/*}" ;;
+      *) return 0 ;;
+    esac
+    case "$folder" in
+      *"$nl"*) return 1 ;;
+    esac
+    there="$top/$folder"
+    [ ! -L "$there" ] || return 1
+    [ -e "$there" ] || continue
+    [ -d "$there" ] || return 1
+    { [ ! -e "$there/.git" ] && [ ! -L "$there/.git" ]; } || return 1
+    if [ -s "$scratch/mounts" ] && grep -qxF -- "$(physical "$there")" "$scratch/mounts"; then return 1; fi
+  done
+}
+
+# entry_at <index file or empty> <path>: sets $entry to the entries of the path itself in
+# that index, or in the main folder's, as "<mode> <blob> <stage>;" each.
+entry_at() {
+  local record
+  entry=""
+  if [ -n "$1" ]; then
+    GIT_INDEX_FILE="$1" git -C "$top" ls-files -s -z -- "$magic$2" > "$scratch/entries"
+  else
+    git -C "$top" ls-files -s -z -- "$magic$2" > "$scratch/entries"
+  fi || die 5 "cannot list the main folder's index; $unchanged"
+  while IFS= read -r -d '' record; do
+    [ "${record#*$tab}" != "$2" ] || entry="$entry${record%%$tab*};"
+  done < "$scratch/entries"
+}
+
+# entries_as <task|6a> [<key>]: true when the index entry of each path the merge changes
+# is the task's, or the one step 6a recorded. With a key, each other path is printed.
+entries_as() {
+  local meta path old_mode new_mode old_blob new_blob status want same=yes
+  if [ "$1" = 6a ]; then
+    rm -f -- "$scratch/index-6a"
+    GIT_INDEX_FILE="$scratch/index-6a" git -C "$top" update-index -z --index-info < "$merge_dir/index-6a" \
+      || die 5 "cannot read the record of the main folder's index; $unchanged"
+  fi
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    if [ "$1" = 6a ]; then
+      entry_at "$scratch/index-6a" "$path"
+      want="$entry"
+    elif [ "$new_mode" = 000000 ]; then
+      want=""
+    else
+      want="$new_mode $new_blob 0;"
+    fi
+    entry_at "" "$path"
+    if [ "$entry" != "$want" ]; then
+      same=no
+      [ -z "${2:-}" ] || stop_at "$2" "$path"
+    fi
+  done < "$scratch/differs"
+  [ "$same" = yes ]
+}
+
+# write_back <n> <path> <old mode> <kind>: writes the path back from step 6a's copy, once
+# the copy's hash is checked, in place of the task's version or of an empty folder; true
+# when the path is then as step 6a found it. A link is written by git, as a checkout does.
+write_back() {
+  local copy="$merge_dir/copies/$1" file="$top/$2" hash
+  safe_parents "$2" || return 1
+  hash="$(git -C "$top" hash-object --no-filters --stdin < "$copy")" || return 1
+  [ "$hash" = "${4##* }" ] || return 1
+  if [ -d "$file" ] && [ ! -L "$file" ]; then
+    rmdir -- "$file" 2>/dev/null || return 1
+  elif [ -e "$file" ] || [ -L "$file" ]; then
+    rm -f -- "$file" || return 1
+  fi
+  case "$2" in
+    */*) mkdir -p -- "$top/${2%/*}" || return 1 ;;
+  esac
+  case "$4" in
+    "compared link "*)
+      rm -f -- "$scratch/link-index"
+      { GIT_INDEX_FILE="$scratch/link-index" git -C "$top" update-index --add --cacheinfo "120000,$hash,$2" &&
+        GIT_INDEX_FILE="$scratch/link-index" git -C "$top" checkout-index -f -- "$2"; } || return 1
+      ;;
+    *)
+      cp -- "$copy" "$file" || return 1
+      if [ "$core_filemode" != false ]; then
+        if [ "$3" = 100755 ]; then chmod +x "$file"; else chmod -x "$file"; fi || return 1
+      fi
+      ;;
+  esac
+  as_found "$2" "$3" "$4"
+}
+
+# alias_is_task <path>: where the file system ignores case, true when the file at a path
+# the task deletes is the task's version of a path it adds under other capitals: a
+# rename by case alone, whose two names are one file.
+alias_is_task() {
+  local meta other old_mode new_mode old_blob new_blob status lower
+  [ "$magic" = ":(top,literal,icase)" ] || return 1
+  lower="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' other || return 1
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    { [ "$new_mode" != 000000 ] && [ "$other" != "$1" ]; } || continue
+    [ "$(printf '%s' "$other" | LC_ALL=C tr '[:upper:]' '[:lower:]')" = "$lower" ] || continue
+    if is_task "$new_mode" "$new_blob" "$1"; then return 0; fi
+  done < "$scratch/differs"
+  return 1
+}
+
+# in_the_way <path>: true when the main folder's index holds an entry that git would drop
+# to add the path, a file in place of a folder above it or one below it, and put_back
+# does not remove that entry itself.
+in_the_way() {
+  local folder="$1" name
+  while :; do
+    case "$folder" in
+      */*) folder="${folder%/*}" ;;
+      *) break ;;
+    esac
+    entry_at "" "$folder"
+    if [ -n "$entry" ] && ! listed "$folder" "$scratch/removed"; then return 0; fi
+  done
+  git -C "$top" ls-files -z -- ":(top,literal)$1" > "$scratch/below" || die 5 "cannot list the main folder's index; $unchanged"
+  while IFS= read -r -d '' name; do
+    case "$name" in
+      "$1"/*) listed "$name" "$scratch/removed" || return 0 ;;
+    esac
+  done < "$scratch/below"
+  return 1
+}
+
+# below_removed <path>: true when a folder above the path is a link of the task's that
+# put_back's plan removes. Git lists a path before the paths below it.
+below_removed() {
+  local folder="$1"
+  [ -s "$scratch/removed-links" ] || return 1
+  while :; do
+    case "$folder" in
+      */*) folder="${folder%/*}" ;;
+      *) return 1 ;;
+    esac
+    ! listed "$folder" "$scratch/removed-links" || return 0
+  done
+}
+
+# listed <path> <file>: true when the file's list of paths, each ended by NUL, holds it.
+listed() {
+  local p
+  while IFS= read -r -d '' p; do [ "$p" != "$1" ] || return 0; done < "$2"
+  return 1
+}
+
+# put_back: puts each path the merge changes back as step 6a found it, where what is
+# there is the task's version or nothing, and their index entries where they are the
+# task's (D16). Every path is judged before any is written, and a .gitattributes file is
+# written last, so that what decides how files are judged changes last. True when the
+# paths and entries are as step 6a recorded; otherwise each one left is named.
+put_back() {
+  local meta path old_mode new_mode old_blob new_blob status kind act n pass gone zero was record left=""
+  attributes_told
+  : > "$scratch/plan"
+  : > "$scratch/removed-links"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    old_mode="${old_mode#:}"
+    IFS= read -r kind <&3 || die 5 "cannot read what step 6a found; $unchanged"
+    if [ "${kind%% *}" = compared ] && below_removed "$path"; then
+      # Under a link of the task's, which goes first: what is there is not the path's.
+      act=write
+    elif as_found "$path" "$old_mode" "$kind"; then
+      act=stay
+    elif [ "${kind%% *}" != compared ]; then
+      # Nothing of the accepted base was there, so a file of the task's version goes.
+      if is_task "$new_mode" "$new_blob" "$path"; then
+        act=remove
+        [ ! -L "$top/$path" ] || printf '%s\0' "$path" >> "$scratch/removed-links"
+      else
+        act=leave
+      fi
+    elif [ ! -e "$top/$path" ] && [ ! -L "$top/$path" ]; then
+      act=write
+    elif [ "$new_mode" = 000000 ] && [ -d "$top/$path" ] && [ ! -L "$top/$path" ]; then
+      # A folder the task made of a file: written back once it is empty.
+      act=write
+    elif is_task "$new_mode" "$new_blob" "$path"; then
+      act=write
+    elif [ "$new_mode" = 000000 ] && alias_is_task "$path"; then
+      act=write
+    else
+      act=leave
+    fi
+    printf '%s\n' "$act" >> "$scratch/plan"
+  done < "$scratch/differs" 3< "$merge_dir/kinds"
+  # The task's files first, then the folders step 6b made, so that what is written back
+  # finds room where the task made a folder of a file, or a file of a folder.
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    IFS= read -r act <&4 || die 5 "cannot read the plan of the way back; $unchanged"
+    if [ "$act" = remove ] && safe_parents "$path"; then rm -f -- "$top/$path" || true; fi
+  done < "$scratch/differs" 4< "$scratch/plan"
+  gone=yes
+  while [ "$gone" = yes ]; do
+    gone=no
+    while IFS= read -r -d '' path; do
+      if [ -d "$top/$path" ] && [ ! -L "$top/$path" ] && safe_parents "$path" && rmdir -- "$top/$path" 2>/dev/null; then gone=yes; fi
+    done < "$merge_dir/absent"
+  done
+  for pass in files attributes; do
+    n=0
+    while IFS= read -r -d '' meta; do
+      IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+      read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+      old_mode="${old_mode#:}"
+      IFS= read -r kind <&3 || die 5 "cannot read what step 6a found; $unchanged"
+      IFS= read -r act <&4 || die 5 "cannot read the plan of the way back; $unchanged"
+      n=$((n + 1))
+      [ "$act" = write ] || continue
+      if is_attributes "$path"; then [ "$pass" = attributes ] || continue; else [ "$pass" = files ] || continue; fi
+      write_back "$n" "$path" "$old_mode" "$kind" || true
+    done < "$scratch/differs" 3< "$merge_dir/kinds" 4< "$scratch/plan"
+  done
+  # Each entry on its own: the task's becomes step 6a's; any other stays.
+  entries_as 6a || true
+  zero="${accepted_sha//[0123456789abcdef]/0}"
+  : > "$scratch/apply"
+  : > "$scratch/restore"
+  : > "$scratch/removed"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    entry_at "$scratch/index-6a" "$path"
+    was="$entry"
+    entry_at "" "$path"
+    [ "$entry" != "$was" ] || continue
+    if [ "$new_mode" = 000000 ]; then [ -z "$entry" ] || continue; else [ "$entry" = "$new_mode $new_blob 0;" ] || continue; fi
+    if [ -n "$was" ]; then
+      printf '%s\t%s\0' "${was%;}" "$path" >> "$scratch/restore"
+    else
+      printf '0 %s\t%s\0' "$zero" "$path" >> "$scratch/apply"
+      printf '%s\0' "$path" >> "$scratch/removed"
+    fi
+  done < "$scratch/differs"
+  # Git drops an entry that is in the way of one it adds: a file in place of a folder
+  # above it, or a file below it. Such an entry that stays is kept, and named below.
+  while IFS= read -r -d '' record; do
+    in_the_way "${record#*$tab}" || printf '%s\0' "$record" >> "$scratch/apply"
+  done < "$scratch/restore"
+  if [ -s "$scratch/apply" ] && ! git -C "$top" update-index -z --index-info < "$scratch/apply"; then
+    index_locked
+    die 5 "cannot put the main folder's index entries back; $unchanged"
+  fi
+  # What is not as step 6a recorded is named, with the lock kept.
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    IFS= read -r kind <&3 || die 5 "cannot read what step 6a found; $unchanged"
+    if ! as_found "$path" "${old_mode#:}" "$kind"; then
+      stop_at LEFT_PATH "$path"
+      left=yes
+    fi
+  done < "$scratch/differs" 3< "$merge_dir/kinds"
+  while IFS= read -r -d '' path; do
+    if [ -e "$top/$path" ] || [ -L "$top/$path" ]; then
+      stop_at LEFT_PATH "$path"
+      left=yes
+    fi
+  done < "$merge_dir/absent"
+  entries_as 6a LEFT_ENTRY || left=yes
+  [ -z "$left" ]
+}
+
+# put_back_and_end <what happened>: puts the main folder back, and ends the run: exit 3
+# with the lock gone when everything is back, exit 5 with the lock kept otherwise.
+put_back_and_end() {
+  if put_back; then
+    merge_open=""
+    printf 'PUT_BACK=yes\n'
+    die 3 "$1: the merge put the files and the index entries it changed back as step 6a found them. Nothing merged"
+  fi
+  die 5 "$1: the merge put back what it could tell it wrote, and left each path and entry named above as it is, with the lock. Make each as the accepted base $accepted_sha has it, keeping elsewhere what you want, then run in $top: worktree.sh merge-resume"
+}
+
+# index_locked: when git's index.lock is in the main folder's git folder, names it and the
+# command to remove it, and ends the run with the merge lock kept. It is never removed
+# here: a git process of the user's may still hold it.
+index_locked() {
+  [ -e "$index_lock" ] || return 0
+  printf 'INDEX_LOCK=%s\n' "$index_lock"
+  die 5 "git cannot write the main folder's index while $index_lock is there: another git process may run there, or one that was cut short left it. The merge lock stays. Once no git process runs in $top, remove it with: rm -- $(quoted "$index_lock"); then run there: worktree.sh merge-resume"
+}
+
+# as_6b_left: the two checks before the way back, and before a restart finishes a merge
+# (4.7, step 6): each path the merge changes is as step 6b left it, with its index entry,
+# and no file that git does not track is at or below a path the way back writes. A path
+# the task deletes that is still as step 6a found it, as a file git could not delete,
+# passes both. True when nothing failed; what failed is named.
+as_6b_left() {
+  local meta path old_mode new_mode old_blob new_blob status kind
+  stopped="" seen="//"
+  : > "$scratch/back"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    old_mode="${old_mode#:}"
+    IFS= read -r kind <&3 || die 5 "cannot read what step 6a found; $unchanged"
+    check_above "$path"
+    if [ "$new_mode" != 000000 ]; then
+      is_git_output "$new_mode" "$new_blob" "$path" || stop_at NOT_UPDATED "$path"
+    elif ! as_found "$path" "$old_mode" "$kind"; then
+      deleted_ok "$path" || stop_at NOT_DELETED "$path"
+      printf '%s\0' "$path" >> "$scratch/back"
+    fi
+  done < "$scratch/differs" 3< "$merge_dir/kinds"
+  untracked_at "$scratch/back"
+  entries_as task ENTRY_CHANGED || true
+  [ -z "$stopped" ]
+}
+
+# way_back <what happened>: after the update went through and the base cannot move, puts
+# the main folder back: the two checks, then git read-tree from the task's commit to the
+# accepted base, then the look of put_back, also when git reports it done. It never moves
+# the base.
+way_back() {
+  # The look at the files reads the attributes on disk, and git would write over bytes
+  # that they map to the index's version.
+  attributes_told
+  if [ "$attrs_told" != yes ]; then
+    printf 'ATTRIBUTES_CHANGED=yes\n'
+    die 5 "$1, and what decides how git writes files out is not as the update had it: a .gitattributes file, info/attributes, the global attributes file, or a setting of line endings or filters changed since. Nothing is put back, and the lock stays. Make it as it was, then run in $top: worktree.sh merge-resume"
+  fi
+  as_6b_left || die 5 "$1, and the paths named above are not as the update left them: nothing is put back, and the lock stays. Once they are, run in $top: worktree.sh merge-resume"
+  journal "step: back"
+  git -C "$top" read-tree -m -u "$tip" "$accepted_sha" 2> "$scratch/update-said" || true
+  [ ! -s "$scratch/update-said" ] || cat -- "$scratch/update-said" >&2
+  put_back_and_end "$1"
+}
+
+# base_elsewhere <tip of the base>: the base left the accepted base during the merge, and
+# the merge never moves it from another value. A tip that holds the task's change leaves
+# the files as they are and lets go of the lock; any other gets the way back.
+base_elsewhere() {
+  printf 'BASE_SHA=%s\n' "$1"
+  if [ -n "$1" ] && change_in "$1"; then
+    merge_open=""
+    printf 'CHANGE_IN_BASE=yes\n'
+    die 3 "the base $base moved to $1 during the merge, and that commit holds the task's change, as after a commit made in the main folder: the files stay as they are. Rebase the task onto the base, which finds its change there"
+  fi
+  printf 'CHANGE_IN_BASE=no\n'
+  way_back "the base $base moved to ${1:-no commit} during the merge"
+}
+
+# move_base <whole|entries>: moves the base from the accepted base to the task's commit,
+# then checks the result (4.7, steps 6c and 6d): the whole index as the merge makes it,
+# or, for a restart, the entries of the paths the merge changes, since the user may have
+# staged other files meanwhile.
+move_base() {
+  local now rc=0 record
+  git -C "$top" update-ref --no-deref -m "worktree.sh: merge $task_branch" "refs/heads/$base" "$tip" "$accepted_sha" >&2 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || now=""
+    if [ "$now" = "$accepted_sha" ]; then
+      printf 'BASE_SHA=%s\n' "$now"
+      die 5 "git did not move the base $base (see above), which is still at the accepted base: the main folder holds the task's change, and the lock stays. Once what kept git from it is gone, run in $top: worktree.sh merge-resume finish, or merge-resume back to put the files back"
+    fi
+    base_elsewhere "$now"
+  fi
+  journal "step: 6d"
+  now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || now=""
+  [ "$now" = "$tip" ] || die 5 "after the move, the base $base is at ${now:-no commit}, not at the task's commit $tip"
+  [ "$(branch_of "$top")" = "$base" ] || die 5 "after the move, the main folder is not on the base $base"
+  if [ "$1" = whole ]; then
+    if ! index_is "$scratch/index-expected"; then
+      cp -- "$scratch/index-now" "$merge_dir/index-found" 2>/dev/null || true
+      printf 'INDEX_DIFFERS=yes\n'
+      die 5 "after the move, the main folder's index is not the one the merge makes"
+    fi
+  elif ! entries_as task; then
+    printf 'INDEX_DIFFERS=yes\n'
+    die 5 "after the move, the main folder's index does not hold the task's entries"
+  fi
+  merge_open=""
+  printf 'MERGED=%s\nBASE=%s\nFROM=%s\nHEAD_SHA=%s\n' "$task_branch" "$base" "$accepted_sha" "$tip"
+  # The user's own changes to other files, which the merge kept.
+  if git -C "$top" status --porcelain=v1 -z --no-renames --untracked-files=no > "$scratch/status" 2>/dev/null; then
+    while IFS= read -r -d '' record; do
+      printf 'KEPT=%s\n' "$(one_line "${record:3}")"
+    done < "$scratch/status"
+  fi
+}
+
 # Merges a task into its base (4.7, steps 6 and 7): brings the main folder's index and
 # files from the accepted base to the task's commit, checks them, and only then moves the
 # base, from the accepted base alone. The list of copied files is the one copy-local
-# wrote. A stop after the update began puts nothing back: the lock stays, with its journal.
+# wrote. An update that fails after it wrote, and a base that moves meanwhile, get the
+# files put back; any other stop after the update began keeps the lock for merge-resume.
 cmd_merge() {
   [ $# -eq 5 ] || usage
   local task_arg="$1" base="$2" expected="$3" accepted="$4" copied="$5" wait="${WORKTREE_LOCK_WAIT:-180}"
@@ -1881,6 +2466,7 @@ cmd_merge() {
   # Step 7: one merge at a time, and no switch meanwhile. The journal starts with the merge.
   lock="$(common_dir "$top")/codex-review-loop-merge-lock"
   take_lock "$lock" "$task_branch" merge "$wait"
+  merge_dir="$lock"
   printf 'branch: %s\nbase: %s\naccepted: %s\ncommit: %s\n' "$task_branch" "$base" "$accepted_sha" "$tip" \
     > "$lock/journal" || die 5 "cannot write the journal of the merge; nothing changed"
   journal "step: 6a"
@@ -1943,7 +2529,8 @@ cmd_merge() {
       # A file that the skip-worktree flag left out: nothing is on disk to lose.
       printf 'none\n' >> "$scratch/kinds"
     elif is_git_output "$old_mode" "$old_blob" "$path"; then
-      printf 'compared\n' >> "$scratch/kinds"
+      found_at "$path"
+      printf 'compared %s\n' "$found_kind" >> "$scratch/kinds"
     elif { [ ! -e "$top/$path" ] && [ ! -L "$top/$path" ]; } || stored_differs "$old_mode" "$old_blob" "$path"; then
       stop_at UNSTAGED "$path"
     else
@@ -1963,6 +2550,7 @@ cmd_merge() {
   untracked_at "$scratch/added"
   [ -z "$stopped" ] || die 3 "the merge would write where git cannot restore what is there, at the paths named above; nothing changed"
   git -C "$top" ls-files -s -z > "$lock/index-6a" || die 5 "cannot record the main folder's index; nothing changed"
+  keep_record
   expect_index
   index_lock="$(git -C "$top" rev-parse --path-format=absolute --git-path index).lock" \
     || die 5 "cannot find the main folder's index; nothing changed"
@@ -1978,9 +2566,9 @@ cmd_merge() {
     [ ! -s "$scratch/update-said" ] || cat -- "$scratch/update-said" >&2
     [ "$rc" -ne 0 ] || break
     # Git refuses before it writes; one that fails while it writes leaves some paths
-    # written and the index as it was. So "nothing changed" is said only of what was looked at.
-    merge_as_before \
-      || die 5 "git's update of the main folder failed after it had changed it, at what is named above; nothing is put back"
+    # written and the index as it was, which are put back. So "nothing changed" is said
+    # only of what was looked at.
+    merge_as_before || put_back_and_end "git's update of the main folder failed after it had changed it, at what is named above"
     if grep -qF -- index.lock "$scratch/update-said"; then
       if [ "$tries" -eq 0 ]; then
         tries=1
@@ -1996,52 +2584,228 @@ cmd_merge() {
   done
 
   # Step 6c: the files, then the base, which git moves only from the accepted base.
+  # A stop here keeps the lock: merge-resume finishes the merge or puts the files back.
   journal "step: 6c"
   merge_as_task \
-    || die 5 "after the update, the paths named above are not as the task's commit has them; the base stays at $accepted_sha, and nothing is put back"
+    || die 5 "after the update, the paths named above are not as the task's commit has them; the base stays at $accepted_sha, and the lock stays. Once they are, run in $top: worktree.sh merge-resume finish, or merge-resume back to put the files back"
   if ! index_is "$scratch/index-expected"; then
     cp -- "$scratch/index-now" "$lock/index-found" 2>/dev/null || true
     printf 'INDEX_DIFFERS=yes\n'
-    die 5 "after the update, the main folder's index is not the one the merge makes; the base stays at $accepted_sha, and nothing is put back"
+    die 5 "after the update, the main folder's index is not the one the merge makes; the base stays at $accepted_sha, and the lock stays, for worktree.sh merge-resume"
   fi
   now="$(branch_of "$top")"
   if [ "$now" != "$base" ]; then
     printf 'BRANCH=%s\n' "$now"
-    die 5 "the main folder left the base $base while the merge ran, for ${now:-a detached HEAD}; the base stays at $accepted_sha, and nothing is put back"
+    die 5 "the main folder left the base $base while the merge ran, for ${now:-a detached HEAD}; the base stays at $accepted_sha, and the lock stays, for worktree.sh merge-resume"
   fi
-  rc=0
-  git -C "$top" update-ref --no-deref -m "worktree.sh: merge $task_branch" "refs/heads/$base" "$tip" "$accepted_sha" >&2 || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || now=""
-    printf 'BASE_SHA=%s\n' "$now"
-    if [ -n "$now" ] && [ "$now" != "$accepted_sha" ] && change_in "$now"; then
-      merge_open=""
-      printf 'CHANGE_IN_BASE=yes\n'
-      die 3 "the base $base moved to $now during the merge, and that commit holds the task's change, as after a commit made in the main folder: the files stay as they are. Rebase the task onto the base, which finds its change there"
-    fi
-    printf 'CHANGE_IN_BASE=no\n'
-    die 5 "the base $base was not moved (see above): it is at ${now:-no commit}, and the main folder holds the task's change; nothing is put back"
-  fi
-
   # Step 6d: the result. Every entry but those of the paths the merge changes is as step
   # 6a recorded it, so the user's staged work counts as kept.
+  move_base whole
+}
+
+# Goes on with a merge whose journal shows a step open, from that journal and the record
+# of step 6a in the lock's folder (4.7, step 6; 4.8). finish or back answers the question
+# that a stop between the update and the move asks; --holder-ended confirms that the run
+# that held the lock has ended, where that cannot be told.
+cmd_merge_resume() {
+  local choice="" ended="" arg lock line key value pid="" step="" open=no alive claim now state record
+  local holder_was journal_was owner
+  local meta path old_mode new_mode old_blob new_blob status kind
+  base="" task_branch="" accepted_sha="" tip=""
+  for arg in "$@"; do
+    case "$arg" in
+      finish | back) [ -z "$choice" ] || usage; choice="$arg" ;;
+      --holder-ended) ended=yes ;;
+      *) usage ;;
+    esac
+  done
+  require_main
+  new_scratch
+  lock="$(common_dir "$top")/codex-review-loop-merge-lock"
+  [ -d "$lock" ] || die 3 "there is no merge lock in this repository, so no merge to go on with; nothing changed"
+  # As read here; the take-over below checks that the lock still holds them.
+  holder_was="$(cat -- "$lock/holder" 2>/dev/null)" || holder_was=""
+  journal_was="$(cat -- "$lock/journal" 2>/dev/null)" || journal_was=""
+  while IFS= read -r line; do
+    case "$line" in
+      "pid: "*) pid="${line#pid: }" ;;
+    esac
+  done <<< "$holder_was"
+  while IFS= read -r line; do
+    key="${line%%: *}"
+    value="${line#*: }"
+    case "$key" in
+      branch) task_branch="$value" ;;
+      base) base="$value" ;;
+      accepted) accepted_sha="$value" ;;
+      commit) tip="$value" ;;
+      step) step="$value" open=yes; [ "$value" != 6a ] || open=no ;;
+      end) step=ended open=no ;;
+    esac
+  done <<< "$journal_was"
+  # Nothing of a merge open: the lock is reported as any command reports it.
+  [ "$open" = yes ] || report_lock "$lock"
+  alive="$(runs "$pid")"
+  [ "$alive" != yes ] || die 3 "the merge of $task_branch that holds the lock still runs, as process $pid; nothing changed. Run this once it has ended"
+  if [ "$alive" = unknown ] && [ "$ended" != yes ]; then
+    die 3 "whether the run that holds the lock (the merge of $task_branch, process ${pid:-unknown}) still runs cannot be told; nothing changed. Once you are sure that no task command runs in this repository, run: worktree.sh merge-resume --holder-ended"
+  fi
+
+  # The record of step 6a; until the lock is taken over, nothing here writes.
+  { [ -n "$task_branch" ] && [ -n "$base" ]; } || die 5 "the merge's journal names no branch or no base; the lock stays"
+  accepted_sha="$(git -C "$top" rev-parse --verify --quiet "$accepted_sha^{commit}")" \
+    || die 5 "the merge's journal names no accepted base that is a commit here; the lock stays"
+  tip="$(git -C "$top" rev-parse --verify --quiet "$tip^{commit}")" \
+    || die 5 "the merge's journal names no task's commit that is a commit here; the lock stays"
+  for record in index-6a differs kinds absent attrs-6a copies; do
+    [ -e "$lock/$record" ] || die 5 "the lock's folder holds no $record, which the merge's step 6a records; the lock stays"
+  done
+  merge_dir="$lock"
+  # As at a merge: git applies the rules of a sparse checkout to every path.
+  [ "$(git -C "$top" config --type=bool --get core.sparseCheckout || true)" != true ] \
+    || die 3 "the main folder has a sparse checkout, whose rules git applies beyond the paths a restart checks; nothing changed, and the lock stays. Once it is turned off, run in $top: worktree.sh merge-resume"
+  wt="$top"
+  set_magic
+  core_symlinks="$(git -C "$top" config --type=bool --get core.symlinks || true)"
+  core_filemode="$(git -C "$top" config --type=bool --get core.filemode || true)"
+  find_mounts "$top" "$scratch/mounts"
+  cp -- "$lock/differs" "$scratch/differs" && cp -- "$lock/absent" "$scratch/absent" \
+    || die 5 "cannot read the record of step 6a; nothing changed"
+  : > "$scratch/change-specs"
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; nothing changed"
+    printf '%s%s\0' "$magic" "$path" >> "$scratch/change-specs"
+  done < "$scratch/differs"
+  # A leftover index.lock stops it before anything is put back, as at a merge.
+  index_lock="$(git -C "$top" rev-parse --path-format=absolute --git-path index).lock" \
+    || die 5 "cannot find the main folder's index; nothing changed"
+  if [ -e "$index_lock" ]; then
+    printf 'LOCK=%s\n' "$lock"
+    now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || now=""
+    printf 'BASE_SHA=%s\n' "$now"
+    git -C "$top" status --short --untracked-files=no >&2 || true
+    index_locked
+  fi
+
+  # Where the merge stopped: the step, the base, and the index.
+  now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || now=""
+  if [ "$step" = back ]; then
+    state=back
+  elif [ "$step" = 6d ] || [ "$now" = "$tip" ]; then
+    state=moved
+  elif [ -n "$now" ] && [ "$now" != "$accepted_sha" ] && change_in "$now"; then
+    # The base took the task's change meanwhile, as by a commit made in the main folder:
+    # what the index holds since does not make it an update cut short.
+    state=elsewhere
+  elif ! entries_as task; then
+    state=inside
+  elif [ "$now" != "$accepted_sha" ]; then
+    state=elsewhere
+  else
+    state=between
+  fi
+  if [ "$state" = between ] && [ -z "$choice" ]; then
+    printf 'LOCK=%s\nRESUMED_AT=%s\nASK=finish-or-back\n' "$lock" "$step"
+    die 5 "the merge of $task_branch stopped between the update of the main folder and the move of the base: the main folder holds the task's change, and the base $base is still at the accepted base. Nothing changed. Run worktree.sh merge-resume finish to move the base, or merge-resume back to put the files back"
+  fi
+  if [ "$state" != between ] && [ -n "$choice" ]; then
+    die 3 "the merge of $task_branch asks for no choice where it stopped; nothing changed. Run worktree.sh merge-resume without $choice"
+  fi
+
+  # The take-over: one restart at a time. The claim is a file that holds the restart's
+  # process from the moment it exists: a hard link, which ln makes for one of two. A
+  # claim whose restart ended before it wrote the holder file is passed, one name on.
+  [ -d "$lock" ] || die 3 "the merge lock changed while this ran: another command has it now; nothing changed"
+  printf '%s\n' "$$" > "$lock/claim-new.$$" || die 5 "cannot write the claim of this restart; nothing changed"
+  claim="$lock/resume-of-${pid//[!0123456789]/}"
+  while :; do
+    if [ ! -e "$claim" ] && [ ! -L "$claim" ] && ln -- "$lock/claim-new.$$" "$claim" 2>/dev/null; then break; fi
+    if [ ! -e "$claim" ] && [ ! -L "$claim" ]; then
+      rm -f -- "$lock/claim-new.$$"
+      die 5 "cannot make the claim of this restart in $lock; nothing changed"
+    fi
+    owner=""
+    if [ -f "$claim" ] && [ ! -L "$claim" ]; then IFS= read -r owner < "$claim" || true; fi
+    case "$(runs "$owner")" in
+      yes)
+        rm -f -- "$lock/claim-new.$$"
+        die 3 "another merge-resume, process $owner, has taken this merge over and still runs; nothing changed"
+        ;;
+      unknown)
+        if [ "$ended" != yes ]; then
+          rm -f -- "$lock/claim-new.$$"
+          die 3 "another merge-resume has taken this merge over, and whether it still runs cannot be told; nothing changed. Once you are sure that no task command runs in this repository, run: worktree.sh merge-resume --holder-ended"
+        fi
+        ;;
+    esac
+    claim="$claim.again"
+  done
+  rm -f -- "$lock/claim-new.$$"
+  # The lock is still the one read above: no other restart ended it, and no other merge
+  # took it since.
+  if [ "$(cat -- "$lock/holder" 2>/dev/null)" != "$holder_was" ] || [ "$(cat -- "$lock/journal" 2>/dev/null)" != "$journal_was" ]; then
+    rm -f -- "$claim"
+    die 3 "the merge lock changed while this ran: another command has it now; nothing changed"
+  fi
+  if ! { printf 'holder: %s\noperation: merge-resume\ntime: %s\npid: %s\n' "$task_branch" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" > "$lock/holder.new" &&
+    mv -f -- "$lock/holder.new" "$lock/holder"; }; then
+    rm -f -- "$claim"
+    die 5 "cannot write the lock's holder file; nothing changed"
+  fi
+  lock_held="$lock"
+  merge_open=yes
+  unchanged="look at $top"
+  printf 'RESUMED_AT=%s\n' "$step"
+  case "$state" in
+    back) put_back_and_end "the way back of the merge was cut short" ;;
+    inside) put_back_and_end "the update of the main folder was cut short" ;;
+    moved) move_base_checked ;;
+    elsewhere) base_elsewhere "$now" ;;
+  esac
+  if [ "$choice" = back ]; then way_back "the merge stopped before the move of the base, and back was asked"; fi
+  # finish: a file git could not delete, still as step 6a found it, goes now (step 6c).
+  stopped=""
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || die 5 "cannot read the paths the merge changes; $unchanged"
+    read -r old_mode new_mode old_blob new_blob status <<< "$meta"
+    old_mode="${old_mode#:}"
+    IFS= read -r kind <&3 || die 5 "cannot read what step 6a found; $unchanged"
+    [ "$new_mode" = 000000 ] && [ "${kind%% *}" = compared ] || continue
+    { [ -f "$top/$path" ] || [ -L "$top/$path" ]; } && as_found "$path" "$old_mode" "$kind" || continue
+    # Not a leftover: the file the task renames by case alone, or one behind its link.
+    ! deleted_ok "$path" || continue
+    if ! { safe_parents "$path" && rm -f -- "$top/$path"; }; then stop_at NOT_DELETED "$path"; fi
+  done < "$scratch/differs" 3< "$lock/kinds"
+  [ -z "$stopped" ] || die 5 "cannot delete the paths named above, which the task deletes: a program may still hold them. The lock stays; run worktree.sh merge-resume finish again once none does"
+  as_6b_left || die 5 "the paths named above are not as the update left them; the base stays at $accepted_sha, and the lock stays"
+  now="$(branch_of "$top")"
+  if [ "$now" != "$base" ]; then
+    printf 'BRANCH=%s\n' "$now"
+    die 5 "the main folder is not on the base $base but on ${now:-a detached HEAD}; the base stays at $accepted_sha, and the lock stays"
+  fi
+  journal "step: 6c"
+  move_base entries
+}
+
+# move_base_checked: a restart after the move of the base: step 6d's checks alone.
+move_base_checked() {
+  local now record
   journal "step: 6d"
   now="$(git -C "$top" rev-parse --verify --quiet "refs/heads/$base^{commit}")" || now=""
-  [ "$now" = "$tip" ] || die 5 "after the move, the base $base is at ${now:-no commit}, not at the task's commit $tip"
-  [ "$(branch_of "$top")" = "$base" ] || die 5 "after the move, the main folder is not on the base $base"
-  if ! index_is "$scratch/index-expected"; then
-    cp -- "$scratch/index-now" "$lock/index-found" 2>/dev/null || true
+  [ "$now" = "$tip" ] || die 5 "the base $base is at ${now:-no commit}, not at the task's commit $tip, after the merge moved it; the lock stays"
+  [ "$(branch_of "$top")" = "$base" ] || die 5 "the main folder is not on the base $base; the lock stays"
+  if ! entries_as task; then
     printf 'INDEX_DIFFERS=yes\n'
-    die 5 "after the move, the main folder's index is not the one the merge makes"
+    die 5 "the main folder's index does not hold the task's entries; the lock stays"
   fi
   merge_open=""
   printf 'MERGED=%s\nBASE=%s\nFROM=%s\nHEAD_SHA=%s\n' "$task_branch" "$base" "$accepted_sha" "$tip"
-  # The user's own changes to other files, which the merge kept.
   if git -C "$top" status --porcelain=v1 -z --no-renames --untracked-files=no > "$scratch/status" 2>/dev/null; then
     while IFS= read -r -d '' record; do
       printf 'KEPT=%s\n' "$(one_line "${record:3}")"
     done < "$scratch/status"
   fi
+  exit 0
 }
 
 [ $# -ge 1 ] || usage
@@ -2057,5 +2821,6 @@ case "$command" in
   rebase) cmd_rebase "$@" ;;
   resolve-continue) cmd_resolve_continue "$@" ;;
   merge) cmd_merge "$@" ;;
+  merge-resume) cmd_merge_resume "$@" ;;
   *) usage ;;
 esac

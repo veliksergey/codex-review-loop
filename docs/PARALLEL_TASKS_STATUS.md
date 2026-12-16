@@ -1,5 +1,11 @@
 # Parallel tasks: how far the build is
 
+**Shelved on 2026-12-16.** The maintainer decided not to add parallel tasks to the
+plugin. The branch keeps the work as it stood, in case it is taken up again: part 3b
+was built, and its review stopped after round 4 of 7. Each round had found new cases
+of the recovery, all fixed. Round 4's fixes passed the cases of the restart, but the
+full test suite was not run after them.
+
 This file says what of [the parallel-tasks plan](PARALLEL_TASKS_PLAN.md) is built, what
 is checked, and what comes next. It is for whoever goes on with the work, a person or
 an agent, on any computer: what is needed to go on is in this repository. Bring it up
@@ -28,9 +34,10 @@ to date when a part ends, and delete it when the feature is released.
   3. `merge`, in two halves with a review each, by the maintainer's decision of
      2026-12-04:
      - 3a, the merge as it runs forward, with its lock and its journal. **Built and
-       reviewed;** a run of the workflow comes next.
-     - 3b, what puts the main folder back after a merge that stopped, and the restart.
-       Not started.
+       reviewed;** the workflow passed on Linux and Windows, and its macOS job, which
+       GitHub cancelled twice for want of a machine, is still to run.
+     - 3b, what puts the main folder back after a merge that stopped, and the restart
+       (`merge-resume`). **Built;** its review comes next.
   4. `retire` and `purge`. Not started.
 - **The plan's phases 2 and 3** are not started.
 
@@ -550,39 +557,225 @@ merge question, and the report's note that no `post-merge` hook runs.
   with a guard taken out failed the cases that cover it, for five guards: the staged
   check, `--no-deref`, the check for a change in the base, the look after a failed
   update, and the refusal of a `.gitattributes` with an unstaged change.
-- **Not checked yet:** the workflow on part 3a: bash 3.2 on macOS, the real symbolic
-  links of Linux and macOS, the read-only folder, and the mount point.
+- **The workflow** passed on part 3a on Linux and Windows. Its macOS job did not run:
+  GitHub cancelled it twice for want of a machine. Bash 3.2 on macOS and the real
+  symbolic links of macOS are not checked on part 3a yet; Linux ran its read-only
+  folder and its mount point.
+
+## Part 3b
+
+### What exists
+
+| File | What it is |
+|---|---|
+| `plugins/codex-review-loop/skills/task/worktree.sh` | In `merge`: the copies that step 6a keeps, the way back after a compare-and-swap that refuses, and the recovery that puts back what a failed update or a failed way back wrote. The new command `merge-resume`. What a stop and the lock's report say of it. |
+| `tests/worktree.test.sh` | The cases of the way back, the recovery, and `merge-resume`, after 3a's; 3a's cases of a stop after the update, which now expect the files put back, or the restart. |
+| `AGENTS.md` | The row of the task skill, and the move of a base branch by `merge-resume` among the safety guarantees. |
+| `docs/PARALLEL_TASKS_PLAN.md`, section 7 | Names `merge-resume`. |
+
+### The acceptance criteria
+
+The maintainer approved these on 2026-12-10, with the words "go with your
+recommendations" to the proposal that held them and its nine decisions (below).
+
+| Command | Runs in | Arguments |
+|---|---|---|
+| `worktree.sh merge` | the main folder | as in 3a |
+| `worktree.sh merge-resume` | the main folder | `[finish\|back] [--holder-ended]`; the rest comes from the journal |
+
+1. Exit codes keep their meaning: 0 merged; 2 usage; 3 refused, or stopped before the
+   base moved with nothing of the merge left in the main folder (now also after the
+   files were put back and the lock released); 5 lock and journal kept, with each path
+   or entry left named, or an unexpected failure.
+2. At step 6a, `merge` keeps in the lock's folder a copy of the bytes of each path the
+   change touches that exists in the accepted base, with its type, its mode, and the
+   hash of its bytes (`hash-object --no-filters`); the copies go when the lock does.
+3. When the compare-and-swap refuses and the base's new tip does not hold the task's
+   change, `merge` makes the two checks (each touched path still as step 6b left it; no
+   untracked or ignored file at or below a path the way back writes), records
+   `step: back`, and runs `git read-tree -m -u <task> <accepted>`.
+4. After it, also when git reports success, it checks the files, the deletions, and the
+   index entries against step 6a's record. All back: it releases the lock and exits 3
+   with `PUT_BACK=yes`. A check of criterion 3 that fails: it puts nothing back, names
+   the path, keeps the lock, and exits 5. It never moves the base.
+5. Before the way back and before any recovery writes, it checks again that no link,
+   junction, or mount point stands above a path it writes.
+6. Recovery (D16), after a failed update, a failed way back, or one that git reports
+   done but is not: each touched path is compared by type, mode, and bytes on disk with
+   the accepted base's version and the task's. The accepted base's version stays; the
+   task's version, or nothing where the task deletes, is written back from the copy
+   after its hash is checked, or removed where the task added it; anything else is left
+   untouched and named (`LEFT_PATH=`).
+7. Where the change also touches a `.gitattributes` file, a path counts as the task's
+   version only when that can be told with the attributes on disk; otherwise it is left
+   and named.
+8. A file that became a folder, and a folder that became a file, are undone in the order
+   that works; a folder that holds anything else by then is not removed, and is named.
+9. Index entries are put back one by one: the task's entry becomes step 6a's; one that
+   is step 6a's stays; one that is neither is left and named (`LEFT_ENTRY=`); no other
+   entry is touched.
+10. At the end it compares the index and the paths with step 6a's record: anything left
+    keeps the lock and the journal and exits 5; all accounted for releases the lock and
+    exits 3 with `PUT_BACK=yes`.
+11. Recovery writes only over a file that is exactly the task's version, or where nothing
+    is: nothing that existed only in the main folder is overwritten.
+12. `merge-resume` refuses, changing nothing (exit 3), with no merge lock, with no step
+    open in its journal, while its holder runs, or when that cannot be told and
+    `--holder-ended` was not given. Otherwise it takes the lock over; a second
+    `merge-resume` at the same moment refuses.
+13. A leftover `index.lock` stops it before any recovery: it reports git's message, what
+    the commands that only read show, and the command to remove it; it never removes
+    it; exit 5.
+14. A crash inside the update (the index is still step 6a's) is put back by the recovery.
+15. A crash between the update and the move (the index holds the task's entries, the base
+    is the accepted base): without a choice it changes nothing and exits 5 with
+    `ASK=finish-or-back`; with `back` it runs the way back; with `finish` it makes the
+    two checks, then step 6c's checks, the move, and step 6d.
+16. A file git could not delete (`NOT_DELETED`): with `finish`, `merge-resume` deletes it
+    when its bytes are still step 6a's, checks again, and goes on.
+17. Other open steps: a base already at the task's commit gets step 6d's checks and exits
+    0 with `MERGED`; a base elsewhere is handled as in criterion 3 (or
+    `CHANGE_IN_BASE`); an open `step: back` is recovered with the two versions the other
+    way round, from the trees, not the index.
+18. A file the user edited after a crash, or bytes a filter maps to the task's version
+    though someone else saved them, is left untouched and named.
+19. A stop now says what was put back and what was left; a command that finds the lock
+    with a journal step open names `merge-resume` as the way on, and still gives no
+    command to remove the lock.
+20. `tests/worktree.test.sh` holds one case for each remaining section-8 "Merge" case,
+    and each interrupted case checks that what existed only in the main folder is there.
+21. The workflow passes on Linux, on macOS under bash 3.2, and on Windows.
+22. Nothing changes for users; `AGENTS.md` names `merge-resume`; the status file and the
+    plan are updated; the documented checks pass.
+
+Out of scope for 3b, and phase 2's: the status file's record of steps 6a to 6d, the
+merge question, the board, `task resume` calling `merge-resume`, and the report's note
+that no `post-merge` hook runs. Part 4's: `retire` and `purge`.
+
+### What the commands do, where the plan leaves it open
+
+- **The nine decisions approved with the criteria.**
+  - The restart is a command of its own, `merge-resume`, that reads the journal, as
+    `resolve-continue` goes on with a rebase.
+  - Where the plan has the restart ask the user, `merge-resume` exits 5 with
+    `ASK=finish-or-back` and changes nothing; the caller asks, and runs it again with
+    the answer. The four exit codes stay.
+  - It does not take a lock over while its holder runs; where that cannot be told,
+    `--holder-ended` is the user's word that it ended (the plan's step 7). A folder that
+    `mkdir` makes inside the lock's folder keeps two restarts from both going on.
+  - The copies are one file per path under `copies/` in the lock's folder, named by the
+    path's place in the list of changed paths; a link's copy is its text. No size limit.
+  - A plain file is written back by copying, then its mode set, then its bytes checked;
+    a link by git from an index of its own, since a link has no filters.
+  - The index entries are put back with one `git update-index --index-info` of those
+    entries only.
+  - `.gitattributes`: the accepted base's side is judged by step 6a's hash of the bytes,
+    so attributes never matter there; the task's side by what git writes out under the
+    attributes on disk.
+  - The tests cut a run short with a stand-in git that kills the script inside a step;
+    on Windows a PowerShell process holds a file open, and those cases skip where there
+    is none.
+  - Part 3b is reviewed as a whole, with the same loop; it is not split further.
+- **What git does, observed with git 2.56 on 2026-12-10.** `git read-tree -m -u` writes
+  the files with the attributes of the index it builds, so step 6b writes with the
+  task's `.gitattributes`: a task that set `eol=crlf` got CRLF. So a path counts as the
+  task's version only when each `.gitattributes` the change touches is on disk the
+  task's version, or gone where the task deletes it. The recovery judges every path
+  before it writes any, and writes a `.gitattributes` last, so that a recovery cut short
+  does not change how the rest is judged the next time. On Windows, with a file held
+  open by a process that allows reading only: for a file the change edits, `git
+  read-tree -m -u` printed "unable to unlink old", exited 128 at once, had written the
+  other files, and left the index as it was; for a file the change deletes, it printed
+  a warning, exited 0, left the file, and wrote the index. No prompt, and no wait.
+- **The record of step 6a** in the lock's folder: `differs`, the changed paths as
+  `git diff-tree --raw -z` lists them; `kinds`, one line for each, what step 6a found
+  there (`compared file <hash>` or `compared link <hash>` for a path in both trees);
+  `absent`, the folders that were not there; `index-6a`; `attrs-6a`, below; and
+  `copies/<n>`. A restart needs each of them; they go with the lock.
+- **The rest of what decides how git writes files**, recorded in `attrs-6a`: the
+  `.gitattributes` of each folder above each path the merge changes, ignored or not,
+  `info/attributes`, and the global attributes file, by the hash of their bytes, and
+  of a link both its text and the bytes it leads to, which git reads; what the
+  system's attributes file sets for each of those paths, as `git check-attr -a` reads
+  it in an empty repository of the run's own, since only `git var GIT_ATTR_SYSTEM`,
+  from git 2.42, gives that file's place; and the settings `core.autocrlf`, `core.eol`,
+  `core.attributesFile`, `core.checkRoundtripEncoding`, `filter.*`, and `attr.*`. A
+  recovery that finds any of it changed counts no path as the task's version, and the
+  way back does not start (`ATTRIBUTES_CHANGED=yes`, exit 5): git's way back writes
+  over a file that its clean filter maps to the index's version. A `.gitattributes`
+  that the task deletes, gone from the folder while the index still holds it, is not
+  read from the index (observed with git 2.56).
+- **The claim of a restart:** a file `resume-of-<pid>` in the lock's folder, named by
+  the holder's process, that holds the restart's own process from the moment it exists:
+  a hard link that `ln` makes to a file the restart wrote, which fails when the name
+  exists. A restart that finds a claim is refused while that restart runs, also with
+  `--holder-ended`; refused without `--holder-ended` when that cannot be told; and
+  otherwise tries the next name. After its claim and before it writes the holder file,
+  the holder and the journal must still be as it read them; otherwise it lets go of its
+  claim and refuses, so that it never takes over the lock of a merge that started since.
+- **A rename by case alone**, where the file system ignores case: the old and the new
+  name are one file. `finish` does not delete it as a leftover of the old name, and the
+  recovery writes the old name back from its copy when the file holds the task's
+  version under the new name.
+- **An entry in the way.** Git drops an index entry that stands in the way of one it
+  adds: a file in place of a folder above it, or an entry below it. The recovery does
+  not put back an entry that such an entry staying in the index is in the way of; it
+  names both (`LEFT_ENTRY`), and keeps the lock.
+- **A folder the task made a link of.** The recovery removes the task's link first, and
+  writes back the accepted base's paths below it from their copies, rather than judging
+  them through the link.
+- **A sparse checkout** stops `merge-resume` as it stops `merge` (exit 3, nothing
+  changed, the lock kept): git's way back would apply its rules to every path.
+- **A base that took the change by hand.** Before the index tells whether an update was
+  cut short, a base that moved to a commit holding the task's change ends the restart
+  with `CHANGE_IN_BASE=yes`, the files as they are, and the lock gone, also when an edit
+  was staged since.
+- **The index after a crash.** The recovery's last check, and the steps 6c and 6d of
+  `merge-resume`, compare the entries of the paths the change touches only, since the
+  user may stage other files between a crash and a restart. `merge` itself keeps 3a's
+  check of the whole index.
+- **Where `merge-resume` finds the merge**, from the journal, the base, and the index:
+  an open way back is recovered; a base at the task's commit gets step 6d; an index
+  without the task's entries is a crash inside the update, and is recovered; a base
+  elsewhere gets the way back, or `CHANGE_IN_BASE=yes`; otherwise the merge stopped
+  between the update and the move, and it asks.
+- **What the commands print**, beside 3a's keys: `PUT_BACK=yes`; `LEFT_PATH` and
+  `LEFT_ENTRY` for what the recovery left; `ENTRY_CHANGED` for an entry that is not the
+  one step 6b made; `ATTRIBUTES_CHANGED=yes`; `RESUMED_AT`, the journal's open step;
+  and `ASK=finish-or-back`.
+  `NOT_UPDATED`, `NOT_DELETED`, `IN_THE_WAY`, and `INDEX_LOCK` keep their meaning.
+
+### What is checked, and what is not
+
+- **The review:** four rounds of seven, stopped when the work was shelved. They found
+  fourteen findings, all valid and fixed, each with a case that failed before its fix.
+  No round came back without findings.
+- **The tests** hold 137 cases of `merge` and `merge-resume` on Windows, 59 more than
+  3a's. In the last full run, before round 4 added three, 130 passed on Windows and
+  four skipped; the three passed in a run of the restart's cases alone. The skips: the mount point and three cases of a
+  read-only folder, which run on Linux and macOS; there, the five cases of a file held
+  open skip instead. The case of the system's attributes file runs only where
+  `git var GIT_ATTR_SYSTEM` names a file that sets something for a kind of file, as on
+  Windows. Copies of the script with a guard taken out failed the cases that
+  cover it, for four guards: the check that a file is the task's version, the
+  attributes on disk in that check, the look for a link above a path before the way
+  back, and the same look before the recovery writes. Without the last, the recovery
+  wrote through a junction into the folder it led to.
+- **Not checked yet:** the workflow on part 3b.
 
 ## What comes next, in this order
 
-1. **Part 3a:** a run of the workflow on the three systems.
-2. **Part 3b:** what puts the main folder back, and the restart, as step 6 of the
-   plan's 4.7 describes them, with the cases of section 8 under "Merge" that 3a left:
-   the way back after a compare-and-swap that refuses (after a write to an updated file,
-   after an ignored file written into a folder that the task made of a file, after a
-   reset from the main folder or from another worktree); a way back cut short, with a
-   staged change of the user's, and with a file the user staged and edited again; a
-   way back that git reports as done while a file is still there; putting back a
-   `.gitattributes` from its copy; a file that became a folder and a folder that became
-   a file, put back in the order that works; an update that fails halfway, put back on
-   Linux and macOS at a read-only folder and on Windows at a held file; a crash between
-   the update and the move, and one inside the update, found by a restart; a user's
-   edit, and bytes a filter maps to the task's version, after such a crash; and an
-   `index.lock` at a restart.
-3. **Part 4:** `retire` and `purge`, as step 8 describes them, with the cases under
+1. **Part 3b:** its review, then a run of the workflow on the three systems, which also
+   runs part 3a's macOS job.
+2. **Part 4:** `retire` and `purge`, as step 8 describes them, with the cases under
    "Retire" and "Purge".
-4. **The plan's phase 2**, then **phase 3**, which ends with the merge to `main` as
+3. **The plan's phase 2**, then **phase 3**, which ends with the merge to `main` as
    release 0.9.0.
 
 ## Open items for later parts
 
-- **Part 3b:** a stop after the update began keeps the lock with the journal open, and
-  until 3b no command recovers it: the lock's report names no command to remove it.
-  3b's restart starts from the journal and `index-6a` in the lock's folder. The
-  messages of such a stop say "nothing is put back"; 3b changes them.
-- **Part 3b:** a `.gitattributes` that the change itself touches is written by step 6b
-  like any other file; putting files back must take the attributes on disk into
-  account, as the plan's paragraph on decision D16 says.
+- **Phase 2, the restart:** `task resume` calls `merge-resume`, asks the user when it
+  prints `ASK=finish-or-back`, and asks before it passes `--holder-ended`.
 - **`switch` and sparse checkouts:** `switch` refuses a main folder with a sparse
   checkout. To refuse only rules that changed and are not applied yet, it would need
   `git sparse-checkout check-rules`, which came with git 2.41, over every entry of the
@@ -611,7 +804,10 @@ merge question, and the report's note that no `post-merge` hook runs.
   record of steps 6a to 6d (4.8), the arguments and outputs of `merge`, the refusal of
   a `.gitattributes` with an unstaged change, the check of the index before the move,
   the command to remove a lock left behind, and the rebase that replays nothing when
-  the base already holds the task's change, which step 5 assumes of every rebase.
+  the base already holds the task's change, which step 5 assumes of every rebase. Nor
+  what part 3b added: the command `merge-resume`, its arguments and outputs, the exit
+  that asks the caller to choose, the record of step 6a in the lock's folder, and the
+  comparison of the touched paths' entries alone at a restart.
 
 ## Open items outside this feature
 

@@ -235,10 +235,14 @@ EOF
 chmod +x "$tmp/bin-lswarn/git" || abort "chmod warning stand-in"
 # A git for the merge's cases. What it does at read-tree is chosen by $READ_TREE: refuse
 # without writing; write $HALF_PATH from $HALF_BLOB and fail; update, then leave $KEEP in
-# place as a file git could not delete; update, then put HEAD on the branch other;
-# update, then send the script a TERM signal; wait at read-tree until $tmp/go exists; or
-# meet an index.lock at the first call only. $UPDATE_REF runs before the merge's
-# update-ref, and $ON_STATUS before its last git status. Both see $git_real and $dir.
+# place as a file git could not delete, with the bytes of $KEEP_BLOB or others; update,
+# then put HEAD on the branch other; update, then send the script a TERM signal; wait at
+# read-tree until $tmp/go exists; meet an index.lock at the first call only; write every
+# file and not the index, and fail (files); or kill the script with signal 9, after
+# writing $HALF_PATH (crash) or every file (crash-files). With $READ_TREE_BACK, the first
+# read-tree runs as $READ_TREE says and the later ones, the way back, as it says, until
+# $tmp/read-tree-seen is removed. $UPDATE_REF runs before the merge's update-ref, and
+# $ON_STATUS before its last git status. Both see $git_real and $dir.
 mkdir -p "$tmp/bin-merge" || abort "stand-in folder"
 cat > "$tmp/bin-merge/git" <<EOF || abort "merge stand-in"
 #!/usr/bin/env bash
@@ -251,10 +255,34 @@ done
 for a in "\$@"; do
   case "\$a" in
     read-tree)
-      case "\${READ_TREE:-}" in
+      mode="\${READ_TREE:-}"
+      if [ -n "\${READ_TREE_BACK:-}" ]; then
+        if [ -e "$tmp/read-tree-seen" ]; then mode="\$READ_TREE_BACK"; else : > "$tmp/read-tree-seen"; fi
+      fi
+      case "\$mode" in
         refuse) echo "fatal: refused before writing" >&2; exit 128 ;;
         half) "\$git_real" -C "\$dir" cat-file blob "\$HALF_BLOB" > "\$dir/\$HALF_PATH"; echo "error: stopped halfway" >&2; exit 128 ;;
-        keep) "\$git_real" "\$@" || exit \$?; printf 'held open\n' > "\$dir/\$KEEP"; exit 0 ;;
+        keep)
+          "\$git_real" "\$@" || exit \$?
+          if [ -n "\${KEEP_BLOB:-}" ]; then "\$git_real" -C "\$dir" cat-file blob "\$KEEP_BLOB" > "\$dir/\$KEEP"; else printf 'held open\n' > "\$dir/\$KEEP"; fi
+          exit 0
+          ;;
+        files)
+          cp "\$dir/.git/index" "$tmp/index-aside" && "\$git_real" "\$@" && cp "$tmp/index-aside" "\$dir/.git/index" || exit 99
+          echo "error: stopped after the files" >&2
+          exit 128
+          ;;
+        crash)
+          if [ -n "\${HALF_DELETE:-}" ]; then rm -f "\$dir/\$HALF_DELETE"; fi
+          if [ -n "\${HALF_PATH:-}" ]; then "\$git_real" -C "\$dir" cat-file blob "\$HALF_BLOB" > "\$dir/\$HALF_PATH"; fi
+          kill -9 "\$PPID"
+          exit 1
+          ;;
+        crash-files)
+          cp "\$dir/.git/index" "$tmp/index-aside" && "\$git_real" "\$@" && cp "$tmp/index-aside" "\$dir/.git/index" || exit 99
+          kill -9 "\$PPID"
+          exit 1
+          ;;
         leave) "\$git_real" "\$@" || exit \$?; "\$git_real" -C "\$dir" symbolic-ref HEAD refs/heads/other; exit 0 ;;
         term) "\$git_real" "\$@"; rc=\$?; kill -TERM "\$PPID"; exit "\$rc" ;;
         hold) : > "$tmp/reached"; while [ ! -e "$tmp/go" ]; do sleep 1; done ;;
@@ -277,6 +305,10 @@ for a in "\$@"; do
       case " \$* " in
         *" --untracked-files=no "*) if [ -n "\${ON_STATUS:-}" ]; then eval "\$ON_STATUS" || exit 99; fi ;;
       esac
+      break
+      ;;
+    ls-files)
+      if [ -n "\${ON_LS_FILES:-}" ] && [ ! -e "$tmp/ls-files-seen" ]; then : > "$tmp/ls-files-seen"; eval "\$ON_LS_FILES" || exit 99; fi
       break
       ;;
   esac
@@ -2173,6 +2205,8 @@ merge_run() { run_in "$repo" merge "$task" dev "$tip" "$start" "$list"; }
 merge_with() { run_with "$1" "$repo" merge "$task" dev "$tip" "$start" "$list"; }
 # untouched: the base at the accepted base, the main folder on it, and no lock.
 untouched() { [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && on_branch "$repo" dev && [ ! -e "$(lock_of "$repo")" ]; }
+# index_as_start: the index holds the accepted base's tree, whatever commit the base is at.
+index_as_start() { [ -z "$(git -C "$repo" diff --cached --name-only "$start")" ]; }
 # lock_kept <step>: the lock stays, with a journal whose last step is <step> and no end.
 lock_kept() {
   local journal
@@ -2183,6 +2217,37 @@ lock_kept() {
 # that edit, and the ignored .env.local, which exist only in the main folder, are there.
 own_work() { echo mine >> "$repo/b.txt" || abort "own work"; }
 own_work_kept() { [ "$(tail -n 1 "$repo/b.txt")" = mine ] && [ "$(cat "$repo/.env.local")" = SECRET=do-not-print ]; }
+resume_run() { run_in "$repo" merge-resume "$@"; }
+# crash_with <bin-dir>: a merge that the stand-in ends with signal 9. Its temporary folder
+# stays behind, so it is made below $tmp.
+crash_with() {
+  mkdir -p "$tmp/leftover" || abort "a folder for what a killed run leaves"
+  out="$(cd "$repo" && TMPDIR="$tmp/leftover" PATH="$1:$PATH" bash "$wt_sh" merge "$task" dev "$tip" "$start" "$list" 2>"$tmp/stderr")"; rc=$?
+}
+# On Windows, $tmp/hold.sh <file> <held> <release> makes a PowerShell process hold the file
+# open, allowing reads only, as an editor or a dev server can; it returns once <held>
+# exists, and the process lets go and removes <held> once <release> exists.
+can_hold() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) command -v powershell.exe > /dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+cat > "$tmp/hold.sh" <<'EOF' || abort "hold script"
+#!/usr/bin/env bash
+file="$(cygpath -w "$1")" held="$(cygpath -w "$2")" release="$(cygpath -w "$3")"
+rm -f "$2" "$3"
+powershell.exe -NoProfile -Command "\$f=[System.IO.File]::Open('$file','Open','Read','Read'); New-Item -ItemType File -Path '$held' | Out-Null; \$n=0; while (-not (Test-Path '$release') -and \$n -lt 480) { Start-Sleep -Milliseconds 250; \$n++ }; \$f.Close(); Remove-Item '$held'" < /dev/null > /dev/null 2>&1 &
+n=0
+while [ ! -e "$2" ] && [ "$n" -lt 240 ]; do sleep 0.25; n=$((n + 1)); done
+[ -e "$2" ]
+EOF
+hold_open() { bash "$tmp/hold.sh" "$1" "$tmp/held" "$tmp/release"; }
+let_go() {
+  local n=0
+  : > "$tmp/release"
+  while [ -e "$tmp/held" ] && [ "$n" -lt 120 ]; do sleep 0.25; n=$((n + 1)); done
+}
 
 # --- merge: where it runs, and what it is given (rules 2, 8) -------------------------
 merge_repo mergeargs
@@ -2546,11 +2611,8 @@ check "merge: a task that renames a file by case alone merges" \
 
 merge_stops mergehalf
 READ_TREE=half HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" merge_with "$tmp/bin-merge"
-check "merge: an update that git reports as failed after it wrote keeps the lock and its journal, names the path, and exits 5" \
-  eval '[ "$rc" -eq 5 ] && has_line NOT_AS_BEFORE=src/a.txt && lock_kept 6b && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && own_work_kept'
-out="$(cd "$repo" && WORKTREE_LOCK_WAIT=0 bash "$wt_sh" merge "$task" dev "$tip" "$start" "$list" 2>"$tmp/stderr")"; rc=$?
-check "merge: a merge that finds the lock of a merge whose journal shows a step open names that task, and gives no command to remove the lock" \
-  eval '[ "$rc" -eq 3 ] && [ "$(val LOCK_OPEN)" = yes ] && [ "$(val LOCK_STEP)" = 6b ] && [ "$(val LOCK_LEFT_BEHIND)" = no ] && said "task/feat" && ! said "rm -r" && lock_kept 6b'
+check "merge: an update that git reports as failed after it wrote is put back from the copies, releases the lock, and exits 3" \
+  eval '[ "$rc" -eq 3 ] && has_line NOT_AS_BEFORE=src/a.txt && has_line PUT_BACK=yes && untouched && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
 
 merge_stops mergereadonly
 mkdir -p "$repo/zz" && echo z > "$repo/zz/z.txt" && git -C "$repo" add zz && git -C "$repo" commit -q -m "a folder" || abort "a folder zz"
@@ -2561,8 +2623,8 @@ tip="$(sha "$task" HEAD)"
 if chmod 555 "$repo/zz" 2>/dev/null && [ "$(id -u 2>/dev/null)" != 0 ] && ! ( : > "$repo/zz/probe" ) 2>/dev/null; then
   merge_run
   chmod 755 "$repo/zz"
-  check "merge: an update that fails halfway at a read-only folder keeps the lock, names what it wrote, and exits 5" \
-    eval '[ "$rc" -eq 5 ] && has_line NOT_AS_BEFORE=src/a.txt && lock_kept 6b && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && [ "$(cat "$repo/zz/z.txt")" = z ] && own_work_kept'
+  check "merge: an update that fails halfway at a read-only folder is put back: what it wrote, and what it deleted, and the lock goes" \
+    eval '[ "$rc" -eq 3 ] && has_line NOT_AS_BEFORE=src/a.txt && has_line PUT_BACK=yes && untouched && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(cat "$repo/zz/z.txt")" = z ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
 else
   chmod 755 "$repo/zz" 2>/dev/null
   rm -f "$repo/zz/probe"
@@ -2576,9 +2638,20 @@ check "merge: a signal after the update began keeps the lock and its journal, an
 
 # --- merge: the files, then the base (step 6c), and the result (step 6d) ---------------
 merge_stops mergekept
-READ_TREE=keep KEEP=gone.txt merge_with "$tmp/bin-merge"
+READ_TREE=keep KEEP=gone.txt KEEP_BLOB="$start:gone.txt" merge_with "$tmp/bin-merge"
 check "merge: a file the update could not delete, as one a program holds open on Windows, stops it before the base moves, with the lock kept" \
-  eval '[ "$rc" -eq 5 ] && has_line NOT_DELETED=gone.txt && lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && own_work_kept'
+  eval '[ "$rc" -eq 5 ] && has_line NOT_DELETED=gone.txt && lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && said "merge-resume" && own_work_kept'
+resume_run
+check "merge-resume: after that stop it changes nothing and asks whether to finish or put back, and the lock stays" \
+  eval '[ "$rc" -eq 5 ] && [ "$(val ASK)" = finish-or-back ] && lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && [ "$(cat "$repo/src/a.txt")" = two ] && [ -f "$repo/gone.txt" ]'
+resume_run finish
+check "merge-resume finish: a file git could not delete, still as the merge found it, is deleted, and the merge goes through" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val MERGED)" = task/feat ] && [ "$(sha "$repo" refs/heads/dev)" = "$tip" ] && [ ! -e "$repo/gone.txt" ] && [ ! -e "$(lock_of "$repo")" ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+merge_stops mergekeptother
+READ_TREE=keep KEEP=gone.txt merge_with "$tmp/bin-merge"
+resume_run finish
+check "merge-resume finish: a file git could not delete whose bytes changed since stays, is named, and the lock stays" \
+  eval '[ "$rc" -eq 5 ] && has_line NOT_DELETED=gone.txt && [ "$(cat "$repo/gone.txt")" = "held open" ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && [ -d "$(lock_of "$repo")" ] && own_work_kept'
 
 merge_stops mergeleft
 READ_TREE=leave merge_with "$tmp/bin-merge"
@@ -2586,9 +2659,30 @@ check "merge: a main folder switched to another branch before the base moves sto
   eval '[ "$rc" -eq 5 ] && [ "$(val BRANCH)" = other ] && lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && [ "$(sha "$repo" refs/heads/other)" = "$start" ] && own_work_kept'
 
 merge_stops mergereset
-RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO"' merge_with "$tmp/bin-merge"
-check "merge: a compare-and-swap that refuses after a reset of the base keeps the lock, moves nothing, and exits 5" \
-  eval '[ "$rc" -eq 5 ] && [ "$(val CHANGE_IN_BASE)" = no ] && [ "$(val BASE_SHA)" = "$(sha "$repo" "$start~1")" ] && [ "$(sha "$repo" refs/heads/dev)" = "$(sha "$repo" "$start~1")" ] && lock_kept 6c && own_work_kept'
+echo staged > "$repo/c.txt" && git -C "$repo" add c.txt || abort "a staged file of the user's"
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF='"$git_real" -C "$dir" reset -q --soft "$RACE_TO"' merge_with "$tmp/bin-merge"
+check "merge: a compare-and-swap that refuses after a reset of the base from the main folder puts the files and the index back, and exits 3" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val CHANGE_IN_BASE)" = no ] && has_line PUT_BACK=yes && [ "$(val BASE_SHA)" = "$(sha "$repo" "$start~1")" ] && [ "$(sha "$repo" refs/heads/dev)" = "$(sha "$repo" "$start~1")" ] && [ ! -e "$(lock_of "$repo")" ] && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(git -C "$repo" diff --cached --name-only "$start")" = c.txt ] && own_work_kept'
+
+merge_stops mergeresetelsewhere
+RACE_TO="$(sha "$repo" "$start~1")" TASK_DIR="$task" UPDATE_REF='"$git_real" -C "$TASK_DIR" update-ref refs/heads/dev "$RACE_TO"' merge_with "$tmp/bin-merge"
+check "merge: the same reset made from another worktree gets the files put back too" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ "$(sha "$repo" refs/heads/dev)" = "$(sha "$repo" "$start~1")" ] && [ ! -e "$(lock_of "$repo")" ] && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && own_work_kept'
+
+merge_stops mergeresetwritten
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO" && echo saved meanwhile > "$dir/src/a.txt"' merge_with "$tmp/bin-merge"
+check "merge: a compare-and-swap that refuses after someone wrote an updated file puts nothing back, names the path, and keeps the lock" \
+  eval '[ "$rc" -eq 5 ] && has_line NOT_UPDATED=src/a.txt && ! has_line PUT_BACK=yes && lock_kept 6c && [ "$(cat "$repo/src/a.txt")" = "saved meanwhile" ] && [ ! -e "$repo/gone.txt" ] && own_work_kept'
+
+merge_repo mergeresetignored
+{ echo p > "$repo/p" && git -C "$repo" add p && git -C "$repo" commit -q -m "a file p"; } || abort "a file p"
+merge_folder
+{ git -C "$task" rm -q p && mkdir "$task/p" && echo x > "$task/p/x.txt"; } || abort "the task makes a folder of p"
+task_tip "p becomes a folder"
+own_work
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO" && echo built > "$dir/p/build.log" && echo "p/build.log" >> "$dir/.git/info/exclude"' merge_with "$tmp/bin-merge"
+check "merge: a compare-and-swap that refuses after a program wrote an ignored file into a folder the task made of a file puts nothing back, and that file stays" \
+  eval '[ "$rc" -eq 5 ] && has_line IN_THE_WAY=p/build.log && ! has_line PUT_BACK=yes && [ "$(cat "$repo/p/build.log")" = built ] && [ -d "$(lock_of "$repo")" ] && own_work_kept'
 
 # The base moves to a commit that holds the task's addition and not its edit: the change
 # is not in the base, so the lock stays. Every path the task changes is compared.
@@ -2601,8 +2695,8 @@ task_tip "the task adds a file too"
   partial="$(git -C "$repo" commit-tree -p "$start" -m "the addition alone" "$(GIT_INDEX_FILE="$tmp/mergepartial/index" git -C "$repo" write-tree)")"; } \
   || abort "a commit that holds the addition alone"
 RACE_TO="$partial" UPDATE_REF='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO"' merge_with "$tmp/bin-merge"
-check "merge: a base moved to a commit that holds only part of the task's change keeps the lock, and exits 5" \
-  eval '[ "$rc" -eq 5 ] && [ "$(val CHANGE_IN_BASE)" = no ] && [ "$(sha "$repo" refs/heads/dev)" = "$partial" ] && lock_kept 6c && own_work_kept'
+check "merge: a base moved to a commit that holds only part of the task's change gets the files put back, and exits 3" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val CHANGE_IN_BASE)" = no ] && has_line PUT_BACK=yes && [ "$(sha "$repo" refs/heads/dev)" = "$partial" ] && [ ! -e "$repo/added.txt" ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
 
 merge_stops mergecommitted
 UPDATE_REF='"$git_real" -C "$dir" commit -q -m "a commit of the user"' merge_with "$tmp/bin-merge"
@@ -2722,6 +2816,507 @@ hold_merge_lock merge "not-a-process"
 merge_waiting 0
 check "merge: a lock whose holder cannot be told to run or not is reported so, with no command to remove it" \
   eval '[ "$rc" -eq 3 ] && [ "$(val LOCK_HOLDER_RUNS)" = unknown ] && [ "$(val LOCK_LEFT_BEHIND)" = unknown ] && ! said "rm -r" && [ -d "$lock" ]'
+rm -r "$lock" || abort "remove the lock"
+
+# --- merge: the way back, and the recovery (4.7, step 6; D16) ---------------------------
+# In these cases the stand-in's update-ref first moves the base to the commit before the
+# accepted base, so that the compare-and-swap refuses.
+reset_ref='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO"'
+printf 'one\n' > "$tmp/one-lf" && printf 'two\r\n' > "$tmp/two-crlf" || abort "files of known bytes"
+
+merge_stops mergebackhalf
+echo staged > "$repo/c.txt" && git -C "$repo" add c.txt || abort "a staged file of the user's"
+index_before="$(git -C "$repo" ls-files -s)"
+rm -f "$tmp/read-tree-seen"
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF="$reset_ref" READ_TREE_BACK=half HALF_PATH=src/a.txt HALF_BLOB="$start:src/a.txt" \
+  merge_with "$tmp/bin-merge"
+rm -f "$tmp/read-tree-seen"
+check "merge: a way back cut short, with a staged change of the user's to another file, leaves the accepted base's files, step 6a's index, and that staged change" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ ! -e "$(lock_of "$repo")" ] && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(git -C "$repo" ls-files -s)" = "$index_before" ] && own_work_kept'
+
+merge_stops mergebackcrash
+rm -f "$tmp/read-tree-seen"
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF="$reset_ref" READ_TREE_BACK=crash crash_with "$tmp/bin-merge"
+rm -f "$tmp/read-tree-seen"
+check "merge: a run that ends during the way back leaves the lock, with the way back open in its journal" \
+  eval '[ "$rc" -ne 0 ] && lock_kept back'
+{ echo staged > "$repo/src/a.txt" && git -C "$repo" add src/a.txt && echo "edited again" > "$repo/src/a.txt"; } || abort "the user's change after the run ended"
+staged_blob="$(git -C "$repo" rev-parse :src/a.txt)"
+resume_run
+check "merge-resume: after a way back cut short, a file the user staged and edited again stays as it is, with its entry, and both are named; the rest is put back" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && has_line LEFT_ENTRY=src/a.txt && [ "$(cat "$repo/src/a.txt")" = "edited again" ] && [ "$(git -C "$repo" rev-parse :src/a.txt)" = "$staged_blob" ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ -z "$(git -C "$repo" diff --cached --name-only "$start" -- gone.txt)" ] && lock_kept back && own_work_kept'
+
+merge_stops mergebackkept
+echo added > "$task/added.txt" || abort "an added file"
+task_tip "the task adds a file too"
+rm -f "$tmp/read-tree-seen"
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF="$reset_ref" READ_TREE_BACK=keep KEEP=added.txt KEEP_BLOB="$tip:added.txt" \
+  merge_with "$tmp/bin-merge"
+rm -f "$tmp/read-tree-seen"
+check "merge: a way back that git reports as done while the task's file it could not delete is still there is looked at, and that file goes" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ ! -e "$repo/added.txt" ] && [ ! -e "$(lock_of "$repo")" ] && index_as_start && [ "$(git -C "$repo" diff --name-only)" = b.txt ] && own_work_kept'
+
+merge_stops mergebackreadonly
+{ mkdir -p "$task/new" && echo added > "$task/new/added.txt"; } || abort "an added file in a new folder"
+task_tip "the task adds a folder"
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO" && chmod 555 "$dir/new"' merge_with "$tmp/bin-merge"
+if [ "$(id -u 2>/dev/null)" != 0 ] && [ -d "$repo/new" ] && ! ( : > "$repo/new/probe" ) 2>/dev/null; then
+  check "merge: a way back that git reports as done while a file it could not delete is still there keeps the lock, and names that file" \
+    eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=new/added.txt && ! has_line PUT_BACK=yes && lock_kept back && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && own_work_kept'
+  chmod 755 "$repo/new"
+  resume_run
+  check "merge-resume: once that file can be deleted, the restart puts the rest back and lets go of the lock" \
+    eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ ! -e "$repo/new" ] && [ ! -e "$(lock_of "$repo")" ] && index_as_start && [ "$(git -C "$repo" diff --name-only)" = b.txt ] && own_work_kept'
+else
+  chmod 755 "$repo/new" 2>/dev/null
+  rm -f "$repo/new/probe"
+  skip "merge: a way back that cannot delete a file in a read-only folder: this system lets a read-only folder be written"
+  skip "merge-resume: the restart after that way back: this system lets a read-only folder be written"
+fi
+
+if can_hold; then
+  merge_stops mergebackheld
+  echo added > "$task/added.txt" || abort "an added file"
+  task_tip "the task adds a file too"
+  RACE_TO="$(sha "$repo" "$start~1")" HOLD="$tmp/hold.sh" HELD="$tmp/held" RELEASE="$tmp/release" \
+    UPDATE_REF='"$git_real" -C "$dir" update-ref refs/heads/dev "$RACE_TO" && bash "$HOLD" "$dir/added.txt" "$HELD" "$RELEASE"' merge_with "$tmp/bin-merge"
+  check "merge: on Windows, a way back that cannot delete a file a program holds open keeps the lock, and names that file" \
+    eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=added.txt && lock_kept back && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && own_work_kept'
+  let_go
+  resume_run
+  check "merge-resume: on Windows, once the program let go of it, the restart deletes that file and lets go of the lock" \
+    eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ ! -e "$repo/added.txt" ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
+
+  merge_stops mergeheld
+  hold_open "$repo/src/a.txt" || abort "hold src/a.txt open"
+  merge_run
+  let_go
+  check "merge: on Windows, an update that fails halfway at a file a program holds open is put back" \
+    eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && untouched && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+
+  merge_stops mergeheldgone
+  hold_open "$repo/gone.txt" || abort "hold gone.txt open"
+  merge_run
+  check "merge: on Windows, a file the task deletes that a program holds open stops the merge before the base moves, with the lock kept" \
+    eval '[ "$rc" -eq 5 ] && has_line NOT_DELETED=gone.txt && lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && own_work_kept'
+  let_go
+  resume_run finish
+  check "merge-resume finish: on Windows, once the program let go of that file, it is deleted and the merge goes through" \
+    eval '[ "$rc" -eq 0 ] && [ "$(sha "$repo" refs/heads/dev)" = "$tip" ] && [ ! -e "$repo/gone.txt" ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
+else
+  skip "merge: a way back at a file a program holds open: only Windows keeps such a file from being deleted, with PowerShell to hold it"
+  skip "merge-resume: the restart after that way back: only on Windows"
+  skip "merge: an update that fails halfway at a file a program holds open: only on Windows"
+  skip "merge: a file the task deletes that a program holds open: only on Windows"
+  skip "merge-resume finish: the file a program held open: only on Windows"
+fi
+
+# Step 6b writes with the task's attributes; the copy gives back the bytes that were there.
+merge_repo mergeattrsback
+{ printf 'src/*.txt -text\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes && git -C "$repo" commit -q -m "attributes"; } \
+  || abort "a .gitattributes file"
+merge_folder
+{ git -C "$task" config core.safecrlf false && printf 'src/*.txt text eol=crlf\n' > "$task/.gitattributes" && echo two > "$task/src/a.txt"; } || abort "the task's change"
+task_tip "the task changes the attributes too"
+own_work
+READ_TREE=files merge_with "$tmp/bin-merge"
+check "merge: a merge cut short of a task that also changes .gitattributes writes a file back from the copy, with the bytes it had before" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && cmp -s "$tmp/one-lf" "$repo/src/a.txt" && [ "$(cat "$repo/.gitattributes")" = "src/*.txt -text" ] && untouched && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+
+merge_repo mergefilefolder
+{ echo p > "$repo/p" && git -C "$repo" add p && git -C "$repo" commit -q -m "a file p"; } || abort "a file p"
+merge_folder
+{ git -C "$task" rm -q p && mkdir "$task/p" && echo x > "$task/p/x.txt"; } || abort "the task makes a folder of p"
+task_tip "p becomes a folder"
+own_work
+READ_TREE=files merge_with "$tmp/bin-merge"
+check "merge: a merge cut short of a task that turns a file into a folder is put back in the order that works" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ -f "$repo/p" ] && [ "$(cat "$repo/p")" = p ] && untouched && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+
+merge_repo mergefolderfile
+{ mkdir -p "$repo/d" && echo x > "$repo/d/x.txt" && git -C "$repo" add d && git -C "$repo" commit -q -m "a folder d"; } || abort "a folder d"
+merge_folder
+{ git -C "$task" rm -q -r d && echo d > "$task/d"; } || abort "the task makes a file of d"
+task_tip "d becomes a file"
+own_work
+READ_TREE=files merge_with "$tmp/bin-merge"
+check "merge: a merge cut short of a task that turns a folder into a file is put back in the order that works" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ "$(cat "$repo/d/x.txt")" = x ] && untouched && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+
+# --- merge-resume: the restart (4.7, steps 6 and 7; 4.8) ---------------------------------
+merge_stops mergecrashbetween
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+check "merge: a run that ends between the update of the files and the move of the base leaves the lock, with step 6c open" \
+  eval 'lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && [ "$(cat "$repo/src/a.txt")" = two ]'
+out="$(cd "$repo" && WORKTREE_LOCK_WAIT=0 bash "$wt_sh" merge "$task" dev "$tip" "$start" "$list" 2>"$tmp/stderr")"; rc=$?
+check "merge: a merge that finds the lock of a merge whose journal shows a step open names that task and merge-resume, and gives no command to remove the lock" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val LOCK_OPEN)" = yes ] && [ "$(val LOCK_STEP)" = 6c ] && [ "$(val LOCK_LEFT_BEHIND)" = no ] && said "task/feat" && said "merge-resume" && ! said "rm -r" && lock_kept 6c'
+resume_run finish back
+check "merge-resume: two choices: usage error" eval '[ "$rc" -eq 2 ] && lock_kept 6c'
+resume_run sideways
+check "merge-resume: an unknown argument: usage error" eval '[ "$rc" -eq 2 ] && lock_kept 6c'
+run_in "$task" merge-resume
+check "merge-resume: refused outside the main folder" eval '[ "$rc" -eq 3 ] && lock_kept 6c'
+resume_run
+check "merge-resume: a restart after a run that ended between the update and the move recognizes it, changes nothing, and asks" \
+  eval '[ "$rc" -eq 5 ] && [ "$(val ASK)" = finish-or-back ] && [ "$(val RESUMED_AT)" = 6c ] && lock_kept 6c && [ "$(cat "$repo/src/a.txt")" = two ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ]'
+# The claim of another restart, a file that holds its process: one that runs, one whose
+# process is not known, and one whose process ended before it wrote the holder file.
+claim="$(lock_of "$repo")/resume-of-$(sed -n 's/^pid: //p' "$(lock_of "$repo")/holder")"
+sleep 300 &
+claimer=$!
+echo "$claimer" > "$claim" || abort "the claim of a restart that runs"
+resume_run finish --holder-ended
+check "merge-resume: a merge that another restart has taken over, which still runs, is refused, also with --holder-ended, and nothing changes" \
+  eval '[ "$rc" -eq 3 ] && said "another merge-resume" && lock_kept 6c && [ "$(cat "$repo/src/a.txt")" = two ] && [ "$(cat "$claim")" = "$claimer" ] && [ ! -e "$claim.again" ]'
+kill "$claimer" 2>/dev/null
+wait "$claimer" 2>/dev/null
+echo not-a-process > "$claim" || abort "a claim whose process cannot be told"
+resume_run finish
+check "merge-resume: a claim whose restart cannot be told to run or not is not taken over without --holder-ended" \
+  eval '[ "$rc" -eq 3 ] && said "--holder-ended" && lock_kept 6c && [ ! -e "$claim.again" ] && [ "$(cat "$repo/src/a.txt")" = two ]'
+true &
+gone=$!
+wait "$gone"
+echo "$gone" > "$claim" || abort "the claim of a restart that has ended"
+resume_run finish
+check "merge-resume finish: a claim left by a restart that ended before it took the lock over does not block the next one; the base moves, and the lock goes" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val MERGED)" = task/feat ] && [ "$(sha "$repo" refs/heads/dev)" = "$tip" ] && [ ! -e "$(lock_of "$repo")" ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+resume_run
+check "merge-resume: with no merge lock it is refused, and nothing changes" eval '[ "$rc" -eq 3 ] && said "no merge lock" && [ "$(sha "$repo" refs/heads/dev)" = "$tip" ]'
+
+merge_stops mergecrashback
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+resume_run back
+check "merge-resume back: after a run that ended between the update and the move, the files and the index are put back, and the lock goes" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && untouched && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+
+# A link or junction that takes the place of a folder after the run ended: nothing is
+# written through it, neither by the way back nor by the recovery.
+merge_stops mergecrashlinkback
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+mkdir -p "$tmp/mergecrashlinkback/elsewhere" && echo two > "$tmp/mergecrashlinkback/elsewhere/a.txt" || abort "a folder elsewhere"
+if rm -rf "$repo/src" && make_link "$repo/src" "$tmp/mergecrashlinkback/elsewhere" 2>/dev/null && [ -L "$repo/src" ]; then
+  resume_run back
+  check "merge-resume back: a link or junction that took the place of a folder above a path stops it before the way back; nothing is put back, and the file there stays" \
+    eval '[ "$rc" -eq 5 ] && has_line THROUGH_LINK=src && ! has_line PUT_BACK=yes && lock_kept 6c && [ "$(cat "$tmp/mergecrashlinkback/elsewhere/a.txt")" = two ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && own_work_kept'
+else
+  skip "merge-resume back: a link that took the place of a folder: this system makes no such link"
+fi
+
+merge_stops mergecrashlinkinside
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+mkdir -p "$tmp/mergecrashlinkinside/elsewhere" && echo two > "$tmp/mergecrashlinkinside/elsewhere/a.txt" || abort "a folder elsewhere"
+if rm -rf "$repo/src" && make_link "$repo/src" "$tmp/mergecrashlinkinside/elsewhere" 2>/dev/null && [ -L "$repo/src" ]; then
+  resume_run
+  check "merge-resume: the recovery writes nothing through a link or junction that took the place of a folder, and names the path behind it" \
+    eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && ! has_line PUT_BACK=yes && lock_kept 6b && [ "$(cat "$tmp/mergecrashlinkinside/elsewhere/a.txt")" = two ] && own_work_kept'
+else
+  skip "merge-resume: the recovery and a link that took the place of a folder: this system makes no such link"
+fi
+
+merge_stops mergecrashelsewhere
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+git -C "$repo" update-ref refs/heads/dev "$start~1" || abort "the base moves elsewhere"
+resume_run finish
+check "merge-resume: a choice where the merge asks none is refused, and nothing changes" \
+  eval '[ "$rc" -eq 3 ] && lock_kept 6c && [ "$(cat "$repo/src/a.txt")" = two ]'
+resume_run
+check "merge-resume: a base that moved elsewhere since the run ended gets the files put back, and stays where it is" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val CHANGE_IN_BASE)" = no ] && has_line PUT_BACK=yes && [ "$(sha "$repo" refs/heads/dev)" = "$(sha "$repo" "$start~1")" ] && [ "$(cat "$repo/src/a.txt")" = one ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
+
+# The user commits the task's change on the base after the run ended, then stages an
+# edit: the base holds the change, so the files and the index stay as they are.
+merge_stops mergecrashcommitted
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+{ git -C "$repo" commit -q -m "the task's change, committed by hand" && echo three > "$repo/src/a.txt" && git -C "$repo" add src/a.txt; } \
+  || abort "the user's commit and staged edit"
+committed="$(sha "$repo" refs/heads/dev)"
+resume_run
+check "merge-resume: a base that took the task's change since the run ended, with an edit staged after it, keeps the files and the index as they are, and the lock goes" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val CHANGE_IN_BASE)" = yes ] && ! has_line PUT_BACK=yes && [ "$(sha "$repo" refs/heads/dev)" = "$committed" ] && [ "$(cat "$repo/src/a.txt")" = three ] && [ ! -e "$repo/gone.txt" ] && [ "$(git -C "$repo" diff --cached --name-only)" = src/a.txt ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
+
+# A sparse checkout turned on after the run ended: git would apply its rules to every
+# path, beyond the paths a restart checks.
+merge_stops mergecrashsparse
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+{ git -C "$repo" config core.sparseCheckout true && printf '/src/\n' > "$repo/.git/info/sparse-checkout"; } || abort "a sparse checkout"
+resume_run back
+check "merge-resume back: a main folder with a sparse checkout is refused before the way back, and nothing changes" \
+  eval '[ "$rc" -eq 3 ] && said "sparse checkout" && lock_kept 6c && [ "$(cat "$repo/src/a.txt")" = two ] && [ ! -e "$repo/gone.txt" ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && own_work_kept'
+
+# A task that turns the folder d into a link to a folder that holds the same file, cut
+# short once the link is made: the link goes, and the file under d is written back.
+mkdir -p "$tmp/link-probe-target" || abort "a folder to link to"
+MSYS=winsymlinks:nativestrict ln -s "$tmp/link-probe-target" "$tmp/link-probe" 2>/dev/null || true
+if [ -L "$tmp/link-probe" ]; then
+  merge_repo mergecrashtasklink
+  { mkdir -p "$repo/d" "$repo/other" && echo same > "$repo/d/a.txt" && echo same > "$repo/other/a.txt" &&
+    git -C "$repo" add d other && git -C "$repo" commit -q -m "two folders" && git -C "$repo" config core.symlinks true; } || abort "two folders"
+  merge_folder
+  { git -C "$task" rm -q -r d && MSYS=winsymlinks:nativestrict ln -s other "$task/d"; } || abort "the task makes a link of d"
+  task_tip "d becomes a link"
+  [ "$(git -C "$task" ls-files -s d | cut -c1-6)" = 120000 ] || abort "the task's link"
+  own_work
+  READ_TREE=crash crash_with "$tmp/bin-merge"
+  { rm -rf "$repo/d" && MSYS=winsymlinks:nativestrict ln -s other "$repo/d" && [ -L "$repo/d" ]; } || abort "the link the update made"
+  resume_run
+  check "merge-resume: after a run that ended once the update made a link of a folder, the link goes and the file under that folder is written back" \
+    eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ -d "$repo/d" ] && [ ! -L "$repo/d" ] && [ "$(cat "$repo/d/a.txt")" = same ] && untouched && own_work_kept'
+else
+  skip "merge-resume: a task that makes a link of a folder: this system makes no link that git reads as one"
+fi
+
+merge_stops mergecrashinside
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+check "merge: a run that ends inside the update leaves the lock, with step 6b open" \
+  eval 'lock_kept 6b && [ "$(cat "$repo/src/a.txt")" = two ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ]'
+sed 's/^pid: .*/pid: not-a-process/' "$(lock_of "$repo")/holder" > "$tmp/holder" && cp "$tmp/holder" "$(lock_of "$repo")/holder" || abort "a holder that cannot be told"
+resume_run
+check "merge-resume: a holder that cannot be told to run or not is not taken over without --holder-ended" \
+  eval '[ "$rc" -eq 3 ] && said "--holder-ended" && lock_kept 6b && grep -q "pid: not-a-process" "$(lock_of "$repo")/holder" && [ "$(cat "$repo/src/a.txt")" = two ]'
+resume_run --holder-ended
+check "merge-resume: a restart finds by the files' bytes what the update wrote, puts it back, and lets go of the lock" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && untouched && [ "$(cat "$repo/src/a.txt")" = one ] && [ "$(cat "$repo/gone.txt")" = gone ] && [ "$(git -C "$repo" status --porcelain)" = " M b.txt" ] && own_work_kept'
+
+merge_stops mergecrashedited
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+echo "edited by the user" > "$repo/src/a.txt" || abort "the user's edit"
+resume_run
+check "merge-resume: a file the user edited after the run ended is left as it is and named, and the lock stays" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && [ "$(cat "$repo/src/a.txt")" = "edited by the user" ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && lock_kept 6b && own_work_kept'
+
+merge_repo mergecrashfilter
+{ printf 'src/*.txt text eol=lf\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes && git -C "$repo" commit -q -m "attributes"; } \
+  || abort "a .gitattributes file"
+merge_folder
+echo two > "$task/src/a.txt" || abort "the task's change"
+task_tip "the task's change"
+own_work
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+cp "$tmp/two-crlf" "$repo/src/a.txt" || abort "bytes that the filter maps to the task's version"
+[ "$(git -C "$repo" hash-object --path=src/a.txt "$repo/src/a.txt")" = "$(git -C "$repo" rev-parse "$tip:src/a.txt")" ] \
+  || abort "the filter does not map those bytes to the task's version"
+resume_run
+check "merge-resume: after such a run, bytes that a filter maps to the task's version, though someone else saved them, are left and named" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && cmp -s "$tmp/two-crlf" "$repo/src/a.txt" && lock_kept 6b && own_work_kept'
+
+# The task changes .gitattributes, and the run ended before git wrote it: the attributes
+# on disk are not those git wrote src/a.txt with, so its version cannot be told.
+merge_repo mergecrashattrs
+{ printf 'src/*.txt -text\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes && git -C "$repo" commit -q -m "attributes"; } \
+  || abort "a .gitattributes file"
+merge_folder
+{ git -C "$task" config core.safecrlf false && printf 'src/*.txt text eol=crlf\n' > "$task/.gitattributes" && echo two > "$task/src/a.txt"; } || abort "the task's change"
+task_tip "the task changes the attributes too"
+own_work
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+resume_run
+check "merge-resume: a file of a task that also changes .gitattributes, whose version the attributes on disk cannot tell, is left and named" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && [ "$(cat "$repo/src/a.txt")" = two ] && [ "$(cat "$repo/.gitattributes")" = "src/*.txt -text" ] && lock_kept 6b && own_work_kept'
+
+# A .gitattributes that the change does not touch, edited after the run ended: git wrote
+# the files with the old one, so the new one cannot tell what git wrote.
+merge_repo mergecrashattrsuser
+{ printf 'src/*.txt text eol=lf\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes && git -C "$repo" commit -q -m "attributes"; } \
+  || abort "a .gitattributes file"
+merge_folder
+echo two > "$task/src/a.txt" || abort "the task's change"
+task_tip "the task's change"
+own_work
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+{ printf 'src/*.txt text eol=crlf\n' > "$repo/.gitattributes" && cp "$tmp/two-crlf" "$repo/src/a.txt"; } || abort "the user's attributes and file"
+resume_run
+check "merge-resume: after a .gitattributes the change does not touch was edited, a file whose bytes the new attributes map to the task's version is left and named" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && cmp -s "$tmp/two-crlf" "$repo/src/a.txt" && [ "$(cat "$repo/.gitattributes")" = "src/*.txt text eol=crlf" ] && lock_kept 6b && own_work_kept'
+
+# The same edit after a run that ended between the update and the move: the way back
+# would let git write over the user's bytes, so it does not start.
+merge_repo mergecrashattrsback
+{ printf 'src/*.txt text eol=lf\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes && git -C "$repo" commit -q -m "attributes"; } \
+  || abort "a .gitattributes file"
+merge_folder
+echo two > "$task/src/a.txt" || abort "the task's change"
+task_tip "the task's change"
+own_work
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+{ printf 'src/*.txt text eol=crlf\n' > "$repo/.gitattributes" && cp "$tmp/two-crlf" "$repo/src/a.txt"; } || abort "the user's attributes and file"
+resume_run back
+check "merge-resume back: after a .gitattributes the change does not touch was edited, the way back does not start, and the user's bytes stay" \
+  eval '[ "$rc" -eq 5 ] && has_line ATTRIBUTES_CHANGED=yes && ! has_line PUT_BACK=yes && cmp -s "$tmp/two-crlf" "$repo/src/a.txt" && lock_kept 6c && [ "$(sha "$repo" refs/heads/dev)" = "$start" ] && own_work_kept'
+
+# A .gitattributes that git ignores, above a path the change touches, applies all the same.
+merge_repo mergecrashattrsignored
+{ printf 'src/.gitattributes\n' >> "$repo/.git/info/exclude" && printf '*.txt text eol=lf\n' > "$repo/src/.gitattributes"; } \
+  || abort "an ignored .gitattributes"
+merge_folder
+echo two > "$task/src/a.txt" || abort "the task's change"
+task_tip "the task's change"
+own_work
+READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+{ printf '*.txt text eol=crlf\n' > "$repo/src/.gitattributes" && cp "$tmp/two-crlf" "$repo/src/a.txt"; } || abort "the user's attributes and file"
+resume_run
+check "merge-resume: after an ignored .gitattributes above a file was edited, a file whose bytes the new attributes map to the task's version is left and named" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && cmp -s "$tmp/two-crlf" "$repo/src/a.txt" && lock_kept 6b && own_work_kept'
+
+# core.attributesFile names a link: git reads the file it points to, which is edited.
+merge_repo mergecrashattrslink
+printf 'src/*.txt text eol=lf\n' > "$tmp/mergecrashattrslink/attributes" || abort "an attributes file elsewhere"
+if MSYS=winsymlinks:nativestrict ln -s "$tmp/mergecrashattrslink/attributes" "$tmp/mergecrashattrslink/attributes-link" 2>/dev/null &&
+  [ -L "$tmp/mergecrashattrslink/attributes-link" ]; then
+  git -C "$repo" config core.attributesFile "$tmp/mergecrashattrslink/attributes-link" || abort "core.attributesFile"
+  merge_folder
+  echo two > "$task/src/a.txt" || abort "the task's change"
+  task_tip "the task's change"
+  own_work
+  READ_TREE=crash HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+  { printf 'src/*.txt text eol=crlf\n' > "$tmp/mergecrashattrslink/attributes" && cp "$tmp/two-crlf" "$repo/src/a.txt"; } || abort "the user's attributes and file"
+  resume_run
+  check "merge-resume: after the file that core.attributesFile links to was edited, a file whose bytes the new attributes map to the task's version is left and named" \
+    eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && cmp -s "$tmp/two-crlf" "$repo/src/a.txt" && lock_kept 6b && own_work_kept'
+else
+  skip "merge-resume: core.attributesFile as a link: this system makes no link to a file"
+fi
+
+# The system's attributes file, which a test cannot edit: GIT_ATTR_NOSYSTEM, set for the
+# restart alone, turns it off, which stands for an edit where it sets something for the path.
+sys_name=""
+sys_file="$(git var GIT_ATTR_SYSTEM 2>/dev/null)" || sys_file=""
+if [ -n "$sys_file" ] && [ -f "$sys_file" ]; then
+  sys_ext="$(sed -n 's/^\*\.\([A-Za-z0-9]*\)[[:space:]].*/\1/p' "$sys_file" | head -n 1)"
+  [ -z "$sys_ext" ] || sys_name="system.$sys_ext"
+fi
+if [ -n "$sys_name" ]; then
+  merge_repo mergecrashattrssystem
+  { echo one > "$repo/$sys_name" && git -C "$repo" add -- "$sys_name" && git -C "$repo" commit -q -m "a file the system's attributes name"; } \
+    || abort "a file the system's attributes name"
+  merge_folder
+  echo two > "$task/$sys_name" || abort "the task's change"
+  task_tip "the task's change"
+  own_work
+  READ_TREE=crash HALF_PATH="$sys_name" HALF_BLOB="$tip:$sys_name" crash_with "$tmp/bin-merge"
+  GIT_ATTR_NOSYSTEM=1 resume_run
+  check "merge-resume: after what the system's attributes file sets for a path changed, a file that holds the task's version is left and named" \
+    eval '[ "$rc" -eq 5 ] && has_line "LEFT_PATH=$sys_name" && [ "$(cat "$repo/$sys_name")" = two ] && lock_kept 6b && own_work_kept'
+else
+  skip "merge-resume: the system's attributes file: none here that git var names, or none that sets something for a kind of file"
+fi
+
+# A .gitattributes that the task deletes, gone from the folder while the index, as the
+# run left it, still holds it: git reads it from there to tell the files' versions.
+merge_repo mergecrashattrsgone
+{ printf 'src/*.txt text eol=crlf\n' > "$repo/.gitattributes" && git -C "$repo" add .gitattributes && git -C "$repo" commit -q -m "attributes" &&
+  rm "$repo/src/a.txt" && git -C "$repo" checkout -q -- src/a.txt; } || abort "a .gitattributes file"
+merge_folder
+{ git -C "$task" rm -q .gitattributes && echo two > "$task/src/a.txt"; } || abort "the task's change"
+task_tip "the task deletes the attributes"
+own_work
+READ_TREE=crash HALF_DELETE=.gitattributes HALF_PATH=src/a.txt HALF_BLOB="$tip:src/a.txt" crash_with "$tmp/bin-merge"
+cp "$tmp/two-crlf" "$repo/src/a.txt" || abort "the user's file"
+resume_run
+check "merge-resume: a .gitattributes that the task deletes, gone from the folder but still in the index, does not tell the files' versions: a file is left and named" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_PATH=src/a.txt && cmp -s "$tmp/two-crlf" "$repo/src/a.txt" && lock_kept 6b && own_work_kept'
+
+# Where the file system ignores case, the old name of a file that the task renames by case
+# alone names the renamed file: it is not a leftover that git could not delete.
+merge_repo mergecrashcase
+echo case > "$repo/Case.txt" && git -C "$repo" add Case.txt && git -C "$repo" commit -q -m "a file" || abort "Case.txt"
+merge_folder
+git -C "$task" mv Case.txt case.txt && git -C "$task" commit -q -m "renamed by case alone" || abort "a rename by case alone"
+tip="$(sha "$task" HEAD)"
+own_work
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+resume_run finish
+check "merge-resume finish: a file that the task renames by case alone is not deleted as a leftover of its old name, and the merge goes through" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val MERGED)" = task/feat ] && [ "$(git -C "$repo" ls-files -- Case.txt case.txt)" = case.txt ] && [ "$(cat "$repo/case.txt")" = case ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
+
+# A way back cut short, of a task that turns a file into a folder, after which the user
+# staged a file of their own in that folder: the file's entry is not put back, since git
+# would drop the user's entry to make room for it.
+merge_repo mergebackcrashfolder
+{ echo p > "$repo/p" && git -C "$repo" add p && git -C "$repo" commit -q -m "a file p"; } || abort "a file p"
+merge_folder
+{ git -C "$task" rm -q p && mkdir "$task/p" && echo x > "$task/p/x.txt"; } || abort "the task makes a folder of p"
+task_tip "p becomes a folder"
+own_work
+rm -f "$tmp/read-tree-seen"
+RACE_TO="$(sha "$repo" "$start~1")" UPDATE_REF="$reset_ref" READ_TREE_BACK=crash crash_with "$tmp/bin-merge"
+rm -f "$tmp/read-tree-seen"
+{ echo mine > "$repo/p/x.txt" && git -C "$repo" add p/x.txt; } || abort "the user's staged file"
+staged_blob="$(git -C "$repo" rev-parse :p/x.txt)"
+resume_run
+check "merge-resume: after a way back cut short, an entry that would drop one the user staged in its place is not put back; both are named, and the user's stays" \
+  eval '[ "$rc" -eq 5 ] && has_line LEFT_ENTRY=p && has_line LEFT_ENTRY=p/x.txt && [ "$(git -C "$repo" rev-parse :p/x.txt)" = "$staged_blob" ] && [ "$(cat "$repo/p/x.txt")" = mine ] && lock_kept back && own_work_kept'
+
+# The same rename with a change of the bytes, cut short inside the update: where the file
+# system ignores case, the two names are one file, which the copy puts back.
+merge_repo mergecrashcasechanged
+echo case > "$repo/Case.txt" && git -C "$repo" add Case.txt && git -C "$repo" commit -q -m "a file" || abort "Case.txt"
+merge_folder
+{ git -C "$task" mv Case.txt case.txt && echo changed > "$task/case.txt" && git -C "$task" add case.txt &&
+  git -C "$task" commit -q -m "renamed by case alone, and changed"; } || abort "a rename by case alone with a change"
+tip="$(sha "$task" HEAD)"
+own_work
+READ_TREE=crash HALF_PATH=case.txt HALF_BLOB="$tip:case.txt" crash_with "$tmp/bin-merge"
+resume_run
+check "merge-resume: a run that ended inside the update of a task that renames a file by case alone and changes it is put back under the old name" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && [ "$(git -C "$repo" ls-files -- Case.txt case.txt)" = Case.txt ] && [ "$(cat "$repo/Case.txt")" = case ] && untouched && own_work_kept'
+
+# Another merge takes the lock after a restart read the old one and before it claims it:
+# the restart leaves that lock to its merge.
+merge_stops mergeresumegeneration
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+lock="$(lock_of "$repo")"
+sleep 300 &
+running=$!
+rm -f "$tmp/ls-files-seen"
+LOCKDIR="$lock" RUNNING="$running" \
+  ON_LS_FILES='rm -r "$LOCKDIR" && mkdir "$LOCKDIR" && printf "holder: task/other\noperation: merge\ntime: now\npid: %s\n" "$RUNNING" > "$LOCKDIR/holder" && printf "branch: task/other\nstep: 6a\n" > "$LOCKDIR/journal"' \
+  run_with "$tmp/bin-merge" "$repo" merge-resume finish
+rm -f "$tmp/ls-files-seen"
+check "merge-resume: a lock that another merge took while the restart looked at the old one is left to that merge, and nothing changes" \
+  eval '[ "$rc" -eq 3 ] && said "changed" && grep -q "pid: $running" "$lock/holder" && [ -z "$(ls "$lock" | grep resume-of)" ] && [ "$(cat "$repo/src/a.txt")" = two ] && [ "$(sha "$repo" refs/heads/dev)" = "$start" ]'
+kill "$running" 2>/dev/null
+wait "$running" 2>/dev/null
+rm -r "$lock" || abort "remove the lock"
+
+merge_stops mergecrashindexlock
+UPDATE_REF='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+: > "$repo/.git/index.lock" || abort "a leftover index.lock"
+resume_run back
+check "merge-resume: a leftover index.lock stops it before anything is put back; it is named, with the command to remove it, and stays" \
+  eval '[ "$rc" -eq 5 ] && [ "$(val INDEX_LOCK)" = "$(git -C "$repo" rev-parse --path-format=absolute --git-path index).lock" ] && [ "$(val BASE_SHA)" = "$start" ] && said "rm -- " && [ -e "$repo/.git/index.lock" ] && lock_kept 6c && [ "$(cat "$repo/src/a.txt")" = two ] && own_work_kept'
+rm -f "$repo/.git/index.lock" || abort "remove index.lock"
+resume_run back
+check "merge-resume back: once the index.lock is gone, the files are put back" \
+  eval '[ "$rc" -eq 3 ] && has_line PUT_BACK=yes && untouched && [ "$(cat "$repo/src/a.txt")" = one ] && own_work_kept'
+
+merge_stops mergecrashmoved
+ON_STATUS='kill -9 "$PPID"; exit 1' crash_with "$tmp/bin-merge"
+check "merge: a run that ends after the move of the base leaves the lock, with step 6d open" \
+  eval 'lock_kept 6d && [ "$(sha "$repo" refs/heads/dev)" = "$tip" ]'
+resume_run
+check "merge-resume: after the move of the base, the restart checks the result and lets go of the lock" \
+  eval '[ "$rc" -eq 0 ] && [ "$(val MERGED)" = task/feat ] && [ "$(val RESUMED_AT)" = 6d ] && [ ! -e "$(lock_of "$repo")" ] && own_work_kept'
+
+merge_stops mergeresumeholder
+lock="$(lock_of "$repo")"
+sleep 300 &
+running=$!
+hold_merge_lock merge "$running" "$(printf 'branch: task/feat\nbase: dev\naccepted: %s\ncommit: %s\nstep: 6a\nstep: 6b\n' "$start" "$tip")"
+resume_run
+check "merge-resume: a merge whose run still goes on is not taken over, and nothing changes" \
+  eval '[ "$rc" -eq 3 ] && said "still runs" && grep -q "pid: $running" "$lock/holder" && [ ! -e "$lock/resume-of-$running" ]'
+kill "$running" 2>/dev/null
+wait "$running" 2>/dev/null
+rm -r "$lock" || abort "remove the lock"
+true &
+gone=$!
+wait "$gone"
+hold_merge_lock merge "$gone" "$(printf 'branch: task/feat\nstep: 6a\nstep: 6b\nstep: 6c\nstep: 6d\nend: exit 0\n')"
+resume_run
+check "merge-resume: a lock with no step of a merge open is reported as left behind, and nothing is taken over" \
+  eval '[ "$rc" -eq 3 ] && [ "$(val LOCK_LEFT_BEHIND)" = yes ] && grep -q "pid: $gone" "$lock/holder"'
 rm -r "$lock" || abort "remove the lock"
 
 # --- safety of this test -------------------------------------------------------------
