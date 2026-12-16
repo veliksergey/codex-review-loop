@@ -259,7 +259,8 @@ P0-P2 findings and runs another round.
 3. Claude implements, runs the checks, completes the handoff, and starts the loop.
    Say "skip review" in your request if you do not want one.
 4. Watch the rounds. Requirement findings start with `(criterion N)`,
-   `(beyond request)`, or `(handoff)`.
+   `(beyond request)`, or `(handoff)`; a departure from your engineering standards
+   starts with `(standards)` and is always P3.
 5. Read the final report. It starts with one verdict from the table below, then
    lists any finding escalated to you, then the findings Claude rejected or moved
    below the must-fix line, then the requirement checklist with who verified each
@@ -307,11 +308,15 @@ finding in a fresh context:
   second look did not run. It gets the finding as Codex wrote it, without its label, the
   scope of the review, the severity scale, the committed version of each instruction
   file the change edits, and, for a requirement finding, your request, criteria, and
-  decisions. It never sees Claude's decision or evidence, neither opens nor searches
-  `docs/reviews/decisions.md`, and gives no weight to what the finding quotes from
-  Claude's own files; a second look that a line of that file reached anyway does not
-  count. It answers whether the finding holds and how severe it is, and names the code
-  it read; an answer without that counts as one that cannot tell.
+  decisions. For a `(standards)` finding it gets your standards and the same request,
+  criteria, and decisions, since the standards give way to what you asked for; it
+  cannot read which code the change adds or edits, so where such a finding turns on
+  that alone it answers that it cannot tell. It never sees Claude's decision or
+  evidence, neither opens nor searches `docs/reviews/decisions.md`, and gives no weight
+  to what the finding quotes from Claude's own files; a second look that a line of that
+  file reached anyway does not count. It answers whether the finding holds and how
+  severe it is, and names the code it read; an answer without that counts as one that
+  cannot tell.
 - When it agrees, or cannot tell, the override stands, and the report says which. When
   it disagrees, Claude traces its evidence and decides again, fixing a valid finding.
   If Claude still holds its override, the finding is `escalated`: not fixed, not
@@ -443,7 +448,7 @@ Every review receives three layers:
 | Layer | Content |
 |---|---|
 | Codex's built-in review guidelines | Compiled into the Codex CLI. They give way to more specific instructions. |
-| The loop's review prompt | `plugins/codex-review-loop/skills/codex-loop/review-prompt.md`, filled per round with the scope, your `--focus`, the whole task file, and the list of instruction files the change edits. It puts security first, asks for unmet criteria as at least P1, additions beyond the request as P2 or P3, and unsupported handoff claims as P2. |
+| The loop's review prompt | `plugins/codex-review-loop/skills/codex-loop/review-prompt.md`, filled per round with the scope, your `--focus`, the whole task file, the list of instruction files the change edits, and your engineering standards: the whole of `~/.claude/engineering-standards.md` when that file exists, read once per run, else `none`. It puts security first, asks for unmet criteria as at least P1, additions beyond the request as P2 or P3, unsupported handoff claims as P2, and departures from your standards, in code the change adds or edits, as P3. |
 | `AGENTS.md` | `~/.codex/AGENTS.md` and the repository's own `AGENTS.md`. |
 
 The output format is Codex's own: a summary, then `Full review comments:` with one

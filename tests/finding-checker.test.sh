@@ -227,6 +227,28 @@ else
   fail "a call swapped to another agent is not caught"
 fi
 
+# The user's engineering standards give way to the user's request, so the skill hands
+# the agent the request with a (standards) finding, and the agent is told the rule.
+# says <file> <text>: whether the file holds the text, however its lines wrap.
+says() { tr -d '\r' < "$1" | tr '\n' ' ' | tr -s ' ' | grep -qF -- "$2"; }
+part="4. Only for a requirement finding or a \`(standards)\` finding, in a run with a task"
+part="$part file: \`The user's request:\`"
+rule="they give way to the user's request, its acceptance criteria, and the user's"
+rule="$rule decisions, and to the rules of the repository's \`AGENTS.md\`"
+if says "$skill" "$part" && says "$agent" "$rule"; then
+  pass "a (standards) finding reaches the agent with the user's request, and the agent is told what the standards give way to"
+else
+  fail "a (standards) finding: the skill does not give the agent the user's request with it, or the agent is not told what the standards give way to"
+fi
+tr -d '\r' < "$skill" | tr '\n' ' ' |
+  sed 's/ or a `(standards)` finding, in a run/ in a run/' > "$tmp/request.md" ||
+  abort "write a variant of the skill"
+if says "$tmp/request.md" "$part"; then
+  fail "a skill that gives the request only with a requirement finding is not caught"
+else
+  pass "a skill that gives the request only with a requirement finding is caught"
+fi
+
 if [ $fails -ne 0 ]; then
   echo "$fails failed"
   exit 1

@@ -5,6 +5,38 @@ installed copy only when the version in `plugins/codex-review-loop/.claude-plugi
 changes; see the README's Update section. Documentation changes that need no update
 are listed at the end.
 
+## 0.9.0 — 2026-12-16
+
+The review prompt can hold your own engineering standards and asks the reviewer to
+report a departure from them as P3.
+
+- When `~/.claude/engineering-standards.md` exists, the loop reads it once, before
+  round 1, and puts the whole of it in a new `<standards>` section of the review
+  prompt, the same text in every round and rebuttal of the run. Without the file, or
+  with one that holds only whitespace, the section says `none`. The file is sent to
+  OpenAI with each review, as the task file is.
+- The prompt tells the reviewer to apply the standards only to code the change adds or
+  edits, and only where the repository's instruction files and the task do not say
+  otherwise; an audit of files that hold no change is not checked against them. A
+  departure is P3, its title starting with `(standards)`, and never P0 to P2 on its
+  own; when the same code is also a defect under security, correctness, tests, or
+  contracts, that defect is reported under its own item at its own severity.
+  A departure that the task records as a decision, with a reason that holds, is not a
+  finding.
+- Claude labels a `(standards)` finding P3 at most, so it waits for your decision and
+  is not fixed unasked. When Claude rejects one, the agent of the second look receives
+  the standards with it, and your request, criteria, and decisions, since the standards
+  give way to them. The agent cannot read which code the change adds or edits, so where
+  such a finding turns on that alone it answers that it cannot tell.
+- A review of a case of the evaluation corpus fills the section with `none` and reads
+  no standards file.
+- The finding's tag in the run summary and in `tests/loop_stats.py` stays `none`.
+- Whether the reviewer keeps such findings at P3 has not been tried in a review yet.
+
+Update if you keep engineering standards for Claude and want the reviewer to check the
+code against them. Without the file the prompt holds one more section, which says
+`none`.
+
 ## 0.8.1 — 2026-12-01
 
 A fix for macOS: the check that 0.8.0 added did not run under the bash that macOS comes

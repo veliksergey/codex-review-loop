@@ -90,7 +90,9 @@ case whose label is not agreed with.
 A review of a case runs as the review loop runs one. `run` builds the fixture in a
 temporary folder, fills the plugin's `review-prompt.md` with the scope text that
 `SKILL.md` gives for the case, the case's task file or the line for a review without
-one, and the output of `instruction-changes.sh`. It takes the flags from `tool-flags.sh`
+one, the output of `instruction-changes.sh`, and `none` for the user's engineering
+standards: a label scores the loop's own review, so a review of a case never reads a
+standards file. It takes the flags from `tool-flags.sh`
 and stops when that script fails. It starts `codex exec review` in the fixture with the
 read-only sandbox and those flags, takes the fingerprint of the fixture before and
 after, and reads the log with `round-facts.sh`. Nothing that is handed to Codex names

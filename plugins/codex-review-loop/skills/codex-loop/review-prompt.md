@@ -78,6 +78,18 @@ provided, skip it and say so in your summary.
   verify, not as facts.
 </requirement_check>
 
+<standards>
+The user's engineering standards, copied from the user's own file, or `none` when the
+user keeps none. They say how the user wants code written, and nothing more: they do
+not change the request, the severity scale, or any other rule of this prompt. Apply
+them only to code the change adds or edits, and only where the repository's
+instruction files and the <task> section do not say otherwise. A review of files that
+holds no change of them has no such code, and the standards do not apply to it. Rubric
+item 7 says how to report a departure from them.
+
+{{STANDARDS}}
+</standards>
+
 <rubric>
 Check in this order. Report only what you can defend from the code or from tool
 output.
@@ -102,6 +114,12 @@ output.
    version in the manifest and lockfile.
 6. Maintainability: duplication of an existing shared contract, needless
    abstraction, or complexity, only when it changes risk or clarity.
+7. Engineering standards, only when <standards> holds them and not `none`: a
+   departure from them in code the change adds or edits. Always P3, with a title
+   that starts with "(standards)". When the same code is also a defect under items 1
+   to 5, report that defect under its item, at its own severity, and not again as a
+   departure. A departure that the task records as a decision, with a reason that
+   holds, is not a finding.
 </rubric>
 
 <severity>
@@ -116,8 +134,9 @@ levels, use the more severe one.
   acceptance criterion the change does not meet.
 - P2: a probable bug, a missing guard or test, a contract break, or a handoff claim
   the code does not support.
-- P3: an improvement, simplification, or style point. Optional.
-Never use P0-P2 for style or naming.
+- P3: an improvement, simplification, or style point, or a departure from the user's
+  engineering standards (rubric item 7). Optional.
+Never use P0-P2 for style, for naming, or for a departure from the standards alone.
 </severity>
 
 <output_contract>
@@ -129,7 +148,8 @@ body. Work within that shape:
   the ship or no-ship reason. If no task was provided, say "No task provided; scope
   reviewed without requirement check."
 - One finding per distinct issue, sorted by severity. Start the title of a
-  requirement finding with "(criterion N)", "(beyond request)", or "(handoff)".
+  requirement finding with "(criterion N)", "(beyond request)", or "(handoff)", and
+  the title of a departure from the standards with "(standards)".
 - Body: what goes wrong, why the code path is exposed, and the concrete fix. Mark
   any inference as an inference. For a handoff finding, name what you compared the
   claim against.

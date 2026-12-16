@@ -15,7 +15,7 @@ before and after the round was identical>
 
 | # | Finding | Reviewer label | Final label | Decision | Evidence | Proof |
 |---|---|---|---|---|---|---|
-| 1 | <the finding in one sentence, starting with (criterion N), (beyond request), or (handoff) when the reviewer gave one> | <P0, P1, P2, P3, or none> | <P0, P1, P2, or P3> | <one decision word> | <what you traced or reproduced, with repository-relative paths, and what you changed> | <the test and "fails before the fix, passes after", or the reason no test is possible> |
+| 1 | <the finding in one sentence, starting with (criterion N), (beyond request), (handoff), or (standards) when the reviewer gave one> | <P0, P1, P2, P3, or none> | <P0, P1, P2, or P3> | <one decision word> | <what you traced or reproduced, with repository-relative paths, and what you changed> | <the test and "fails before the fix, passes after", or the reason no test is possible> |
 
 Write "None." in place of the table when the review reported no finding.
 

@@ -231,7 +231,7 @@ What the check does not do:
 
 ### Build the prompt
 
-Read `${CLAUDE_SKILL_DIR}/review-prompt.md` and replace four placeholders:
+Read `${CLAUDE_SKILL_DIR}/review-prompt.md` and replace five placeholders:
 
 `{{SCOPE}}`, by mode:
 
@@ -296,8 +296,17 @@ review the edit, and to check once every new row of `docs/reviews/decisions.md`.
 files are listed, name them to the user before the round. If the script exits non-zero,
 stop and report its message.
 
+`{{STANDARDS}}`: the user's engineering standards, the whole content of
+`~/.claude/engineering-standards.md` in the user's home folder, pasted unchanged; or
+the single word `none` when that file does not exist or holds only whitespace. Read it
+with the Read tool once, before round 1, and use that same text in every round, second
+look, and rebuttal of the run, so that each judges against the same standards. When the
+file exists, tell the user before round 1 that the reviewer will check the change
+against it. The prompt makes a departure from these standards P3.
+
 Write the result to `$LOG_DIR/$RUN-round$N-prompt.md` with the Write tool. Confirm
-no `{{` remains.
+no `{{` remains outside the texts you pasted: a task file or a standards file can hold
+`{{` of its own.
 
 ### Run Codex
 
@@ -446,7 +455,8 @@ Codex renders its result as a short summary followed by `Full review comments:`,
 one finding per bullet as `[Pn] Title — <absolute path>:<lines>` with a
 one-paragraph body. That shape comes from Codex's own output schema and the prompt
 cannot change it. Requirement findings carry `(criterion N)`, `(beyond request)`, or
-`(handoff)` at the start of the title.
+`(handoff)` at the start of the title, and a departure from the user's engineering
+standards carries `(standards)`.
 
 Mention check, uncommitted and branch modes: for every untracked file in scope
 (from `git status --porcelain --untracked-files=all`, lines starting with `??`,
@@ -486,6 +496,10 @@ Requirement findings follow the same table with these specifics:
   Handoff section and say so in the triage table.
 - Never edit the task file to make a finding disappear. It changes only to record a
   user decision or to correct a factual claim about the code.
+
+A `(standards)` finding is P3 at most: a valid one goes on the "awaiting your decision"
+list. When the code it names is also a defect at P0 to P2, decide that defect as a
+finding of its own, by the table above.
 
 ### Second look at an override
 
@@ -527,11 +541,11 @@ prompt holds these parts and nothing else:
    `[P0]` to `[P3]`.
 3. `Severity scale:` and the `<severity>` section of
    `${CLAUDE_SKILL_DIR}/review-prompt.md`, copied unchanged.
-4. Only for a requirement finding in a run with a task file: `The user's request:` and
-   the task file's `## Request (verbatim)` and `## Acceptance criteria` sections,
-   copied unchanged, and of each decision marked `[user, <date>]`, that mark and the
-   user's quoted words only. The text after the quote is yours: it says what you made
-   of the user's words.
+4. Only for a requirement finding or a `(standards)` finding, in a run with a task
+   file: `The user's request:` and the task file's `## Request (verbatim)` and
+   `## Acceptance criteria` sections, copied unchanged, and of each decision marked
+   `[user, <date>]`, that mark and the user's quoted words only. The text after the
+   quote is yours: it says what you made of the user's words.
 5. Only when `instruction-changes.sh` listed files for the round:
    `Instruction files the change edits:` and the lines it printed, then, for each
    listed `AGENTS.md`, `AGENTS.override.md`, or `CLAUDE.md` that the change does not
@@ -539,6 +553,10 @@ prompt holds these parts and nothing else:
    the base it printed, copied unchanged. The agent starts without your and the
    project's `CLAUDE.md` files, and the files on disk hold the change's own version of
    these rules.
+6. Only for a `(standards)` finding: `The user's engineering standards:` and the text
+   that `{{STANDARDS}}` holds for the run, copied unchanged. The standards give way to
+   what the user asked for, which is why part 4 goes with such a finding; the agent's
+   own instructions say where else the standards do not apply.
 
 Add nothing else: not your decision, your evidence, Codex's label, the handoff, or
 your own decisions. The agent judges the finding, not your argument about it, and a
@@ -597,8 +615,9 @@ none; write `not run` for the rebuttal of each such finding.
    `$LOG_DIR/$RUN-round$N-prompt.md`, held in their places: the focus after
    `Extra focus from the user:`, and the task between `<task>` and `</task>`.
    `{{INSTRUCTIONS}}` is what `instruction-changes.sh` printed for the round,
-   unchanged. The rebuttal judges what the review judged: a change you made to the
-   task file since, such as a corrected handoff claim, goes into your evidence.
+   unchanged. `{{STANDARDS}}` is the text the run read before round 1. The rebuttal
+   judges what the review judged: a change you made to the task file since, such as a
+   corrected handoff claim, goes into your evidence.
    Write the prompt to `$LOG_DIR/$RUN-round$N-rebuttal-prompt.md`.
 2. Run it as step 4 runs a round, under the same rules: record the fingerprint first,
    get the tool flags again, add what `--model` and `--effort` add to a round, and

@@ -204,6 +204,10 @@ class Small(unittest.TestCase):
 
 class RunTest(Small):
     def test_a_review_runs_codex_as_the_loop_does_and_leaves_a_folder_of_its_own(self):
+        # A standards file in the home folder is a user's: a review of a case never reads it.
+        standards = os.path.join(self.home, ".claude", "engineering-standards.md")
+        write(standards, "Name every variable in capitals.\n")
+        self.addCleanup(os.remove, standards)
         before = (eval_corpus.tree(self.corpus), eval_corpus.tree(self.repository))
         code, out, err = self.command("run", "w-broken", results=None)
         self.assertEqual(code, 0, err)
@@ -225,6 +229,8 @@ class RunTest(Small):
         self.assertIn("<task>\n" + corpus_tests.TASK + "\nAll done.\n</task>", prompt)
         self.assertIn("does not\napply.\nnone\n\nThese files carry rules", prompt)
         self.assertIn("Extra focus from the user: none\n", prompt)
+        self.assertIn("to report a departure from them.\n\nnone\n</standards>", prompt)
+        self.assertNotIn("Name every variable in capitals", prompt)
         self.assertNotIn("{{", prompt)
         # Codex was given that prompt, and its log echoes it.
         self.assertIn(prompt, eval_review.read(os.path.join(folder, "review-codex.log")))

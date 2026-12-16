@@ -197,15 +197,16 @@ def scope_of(case):
 
 
 def prompt_for(case, task, work):
-    """The prompt of a review of a built fixture: review-prompt.md, each of its four
-    placeholders filled as SKILL.md says."""
+    """The prompt of a review of a built fixture: review-prompt.md, each of its five
+    placeholders filled as SKILL.md says, but for the user's engineering standards."""
     template = read(os.path.join(SKILL, "review-prompt.md"))
     listed = eval_corpus.must(script("instruction-changes.sh", work),
                               "the instruction files that the change edits cannot be listed")
+    # No user's standards: a label scores the loop's own review, on any computer.
     values = {"SCOPE": scope_of(case), "FOCUS": "none", "INSTRUCTIONS": text(listed),
-              "TASK": read(task).rstrip("\n") if task else NO_TASK}
+              "TASK": read(task).rstrip("\n") if task else NO_TASK, "STANDARDS": "none"}
     if sorted(PLACEHOLDER.findall(template)) != sorted(values):
-        raise Problem("review-prompt.md does not hold each of its four placeholders once")
+        raise Problem("review-prompt.md does not hold each of its five placeholders once")
     # In one pass: a task file that holds the name of a placeholder is left as it is.
     return PLACEHOLDER.sub(lambda found: values[found.group(1)], template)
 

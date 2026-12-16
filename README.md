@@ -24,7 +24,10 @@ This repository is a Claude Code plugin. It installs two commands:
 2. Claude writes the code, runs the repository's checks, and fills in a handoff:
    files changed, tests and what each proves, assumptions, risks.
 3. Claude starts Codex in a read-only sandbox with the change and the task file.
-   Codex reports findings labeled P0 (worst) to P3. Claude prints them verbatim.
+   Codex reports findings labeled P0 (worst) to P3. Claude prints them verbatim. If
+   you keep engineering standards in `~/.claude/engineering-standards.md`, the review
+   prompt holds them too, and asks Codex to report each departure from them, in code
+   the change adds or edits, as P3, its title starting with `(standards)`.
 4. Claude verifies each finding against the code. Valid P0-P2 findings are fixed
    with a regression test. P3 items wait for your decision. Before Claude rejects a
    finding, or moves one below the must-fix line, a read-only agent checks it in a
@@ -207,8 +210,9 @@ made. Review logs stay in `~/.claude/codex-reviews/` until you delete them.
   repository, so they never become part of the next review. The folder records which
   repository it belongs to, and the loop stops when another repository with the same
   folder name tries to use it.
-- Codex runs on your ChatGPT account, so the full task file and whatever the
-  reviewer reads are sent to OpenAI. The sandbox blocks writing, not reading: the
+- Codex runs on your ChatGPT account, so the full task file, your
+  `~/.claude/engineering-standards.md` when you keep one, and whatever the reviewer
+  reads are sent to OpenAI. The sandbox blocks writing, not reading: the
   reviewer can read files outside the change. Its web searches, and the public pages
   it opens, are requests it composes itself. Claude starts the loop on its own after
   each implementation task; say "skip review" for code that must not be sent. Keep
@@ -220,9 +224,10 @@ The plugin's authors collect nothing: there is no service, no telemetry, and
 nothing sent to the authors. Two tools send data to their own providers while the
 loop runs:
 
-- The Codex CLI sends OpenAI the task file, whatever the reviewer reads while it
-  reviews, and its web searches, under your own ChatGPT account; in a rebuttal, also
-  Claude's evidence against the findings it rejected. That is governed by
+- The Codex CLI sends OpenAI the task file, your engineering standards file when you
+  keep one, whatever the reviewer reads while it reviews, and its web searches, under
+  your own ChatGPT account; in a rebuttal, also Claude's evidence against the findings
+  it rejected. That is governed by
   OpenAI's privacy policy at https://openai.com/policies/privacy-policy and by your
   plan.
 - Claude Code sends the model provider you run it with your prompts and the model's
